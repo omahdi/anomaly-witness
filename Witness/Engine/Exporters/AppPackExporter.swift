@@ -100,10 +100,10 @@ enum AppPackExporter {
 
     /// The whole recording as it is, minus coordinates unless they were asked for.
     static func rawEntries(bundleURL: URL, folder: String, includeLocation: Bool) throws -> [ZipArchiveWriter.Entry] {
-        let edits = includeLocation ? LocationScrubber.Edits() : try LocationScrubber.edits(for: bundleURL)
         var files = try ManifestEngine.eligibleFiles(in: bundleURL).map { (path: $0.relPath, url: $0.url) }
+        let edits = includeLocation ? LocationScrubber.Edits() : try LocationScrubber.edits(for: bundleURL)
         let manifest = bundleURL.appending(path: ManifestEngine.filename)
-        if FileManager.default.fileExists(atPath: manifest.path) { files.append((ManifestEngine.filename, manifest)) }
+        if BundleFile.isRegular(manifest) { files.append((ManifestEngine.filename, manifest)) }
         return files.filter { !edits.omitting.contains($0.path) }.map { file in
             .init(path: "\(folder)/\(file.path)", source: edits.replacing[file.path].map { .data($0) } ?? .file(file.url))
         }
@@ -252,7 +252,7 @@ enum AppPackExporter {
             }
             func value(_ name: String) -> Float { Float(row.number(name) ?? 0) }
             poses.append(CameraPoseSample(
-                frame: row.number("frame").map { Int($0) } ?? rows - 1,
+                frame: row.integer("frame", in: SafeNumber.countRange) ?? rows - 1,
                 tHost: t,
                 transform: simd_float4x4(columns: (world(right), world(up), world(back), SIMD4<Float>(0, 0, 0, 1))),
                 fx: value("fx"), fy: value("fy"), cx: value("cx"), cy: value("cy"),
@@ -284,7 +284,8 @@ enum AppPackExporter {
             if s.hasSuffix("_l") { s = s.dropLast(2) + "left" } else if s.hasSuffix("_r") { s = s.dropLast(2) + "right" }
             return s.replacingOccurrences(of: "_", with: "")
         }
-        let rate = fps.isFinite && fps >= 1 ? fps.rounded() : 60
+        let rate = SafeNumber.double(fps, in: 1...1000)?.rounded() ?? 60
+        let perSecond = Int(rate) * 1000
         let zone = TimeZone.current
         var out = "Timecode,BlendShapeCount," + faceShapes.joined(separator: ",") + "\n"
         var columns: [Int]?
@@ -303,11 +304,12 @@ enum AppPackExporter {
 
             // Time of day on the phone, the same clock as the slate.
             let unix = t + clockOffsetToUnix
+            guard (0...10_000_000_000).contains(unix) else { return }
             let local = unix + Double(zone.secondsFromGMT(for: Date(timeIntervalSince1970: unix)))
             let day = local - (local / 86_400).rounded(.down) * 86_400
             // Thousandths of a frame, so rounding can never print a frame number equal to the rate.
-            let ticks = Int((day * rate * 1000).rounded()) % Int(86_400 * rate * 1000)
-            let perSecond = Int(rate) * 1000
+            guard let rawTicks = SafeNumber.int(day * rate * 1000) else { return }
+            let ticks = rawTicks % (86_400 * perSecond)
             let second = ticks / perSecond
             let frame = Double(ticks % perSecond) / 1000
             out += String(format: "%02d:%02d:%02d:%06.3f,%d", second / 3600, second / 60 % 60, second % 60, frame, faceShapes.count)
@@ -338,6 +340,10 @@ enum CaptureTables {
             return v
         }
         func number(_ name: String) -> Double? { names[name].flatMap(number(at:)) }
+
+        func integer(_ name: String, in range: ClosedRange<Int>) -> Int? {
+            number(name).flatMap { SafeNumber.int($0.rounded(.towardZero), in: range) }
+        }
     }
 
     static func forEachRow(in url: URL, _ body: (Row) -> Void) {
@@ -433,13 +439,15 @@ struct PackScene: Sendable {
     var focus: [Int: Double] = [:]
 
     var hasMesh: Bool { !room.vertices.isEmpty && room.indices.count >= 3 }
-    var width: Double { turn % 180 == 0 ? rawWidth : rawHeight }
-    var height: Double { turn % 180 == 0 ? rawHeight : rawWidth }
+    var width: Double { SafeNumber.double(turn % 180 == 0 ? rawWidth : rawHeight, in: 1...65_536) ?? 0 }
+    var height: Double { SafeNumber.double(turn % 180 == 0 ? rawHeight : rawWidth, in: 1...65_536) ?? 0 }
     /// Host time of frame 1: the first picture, or the first sound when nothing was filmed.
     var origin: Double? { main?.start ?? sounds.compactMap(\.start).min() }
     var lastFrame: Int {
-        let seconds = main?.seconds ?? sounds.compactMap { s in s.start.map { $0 + s.seconds - (origin ?? $0) } }.max() ?? 0
-        return max(1, eyes.last?.frame ?? 1, Int((seconds * fps).rounded()))
+        let seconds = main?.seconds ?? sounds.compactMap { s in
+            s.start.flatMap { SafeNumber.double($0 + s.seconds - (origin ?? $0), in: SafeNumber.secondsRange) }
+        }.max() ?? 0
+        return max(1, eyes.last?.frame ?? 1, SafeNumber.int(seconds * fps, in: SafeNumber.countRange) ?? 0)
     }
 
     static func load(name: String, bundle: RecordingBundle, detail: RecordingDetail, mesh: MeshData) async -> PackScene {
@@ -535,16 +543,20 @@ struct PackScene: Sendable {
     }
 
     private static func clip(_ ref: VideoStreamRef, root: URL) async -> Clip {
-        var width = ref.width, height = ref.height
-        var fps = ref.fps
+        var width = SafeNumber.int(ref.width, in: SafeNumber.pixelRange) ?? 0
+        var height = SafeNumber.int(ref.height, in: SafeNumber.pixelRange) ?? 0
+        var fps = SafeNumber.double(ref.fps, in: SafeNumber.fpsRange) ?? 30
         var seconds = 0.0
         var audio: [Int] = []
         let asset = AVURLAsset(url: ref.url)
         if let track = try? await asset.loadTracks(withMediaType: .video).first,
            let (size, rate, range) = try? await track.load(.naturalSize, .nominalFrameRate, .timeRange) {
-            if size.width > 0, size.height > 0 { (width, height) = (Int(size.width.rounded()), Int(size.height.rounded())) }
+            if let w = SafeNumber.int(Double(size.width), in: SafeNumber.pixelRange),
+               let h = SafeNumber.int(Double(size.height), in: SafeNumber.pixelRange) {
+                (width, height) = (w, h)
+            }
             fps = ParcelExporter.resolveFPS(detailFPS: ref.fps, trackFPS: Double(rate), poses: [])
-            if range.duration.seconds.isFinite { seconds = max(0, range.duration.seconds) }
+            seconds = SafeNumber.double(range.duration.seconds, in: SafeNumber.secondsRange) ?? 0
         }
         for track in (try? await asset.loadTracks(withMediaType: .audio)) ?? [] {
             let format = try? await track.load(.formatDescriptions).first
@@ -563,7 +575,9 @@ struct PackScene: Sendable {
                 end = t
             }
         }
-        if seconds == 0, let start, let end { seconds = end - start + 1 / max(1, fps) }
+        if seconds == 0, let start, let end {
+            seconds = SafeNumber.double(end - start + 1 / max(1, fps), in: SafeNumber.secondsRange) ?? 0
+        }
 
         let sideways = ParcelExporter.normalizeTurn(ref.rotationInFile ?? ref.rotation) % 180 != 0
         let (file, title) = switch ref.id {
@@ -575,7 +589,7 @@ struct PackScene: Sendable {
         return Clip(
             ref: ref, url: ref.url, path: "media/\(file)", title: title,
             width: sideways ? height : width, height: sideways ? width : height,
-            fps: fps, seconds: seconds, start: start ?? 0, audioTracks: audio
+            fps: fps, seconds: seconds, start: start.flatMap { SafeNumber.double($0, in: 0...1e10) } ?? 0, audioTracks: audio
         )
     }
 
@@ -584,7 +598,7 @@ struct PackScene: Sendable {
         var starts: [String: Double] = [:]
         for channel in info["channels"] as? [[String: Any]] ?? [] {
             guard let file = channel["file"] as? String, let t = (channel["start_t_host"] as? NSNumber)?.doubleValue else { continue }
-            starts[(file as NSString).lastPathComponent] = t
+            starts[(file as NSString).lastPathComponent] = SafeNumber.double(t, in: 0...1e10)
         }
         return detail.audioTracks.compactMap { track in
             let file = track.url.lastPathComponent
@@ -595,7 +609,8 @@ struct PackScene: Sendable {
             return Sound(
                 url: track.url, path: "audio/\(file)", title: track.label,
                 start: starts[file] ?? (isTakeSound ? mainStart : nil),
-                seconds: track.durationSeconds, sampleRate: Int(track.sampleRate.rounded()),
+                seconds: SafeNumber.double(track.durationSeconds, in: SafeNumber.secondsRange) ?? 0,
+                sampleRate: SafeNumber.int(track.sampleRate, in: 1...768_000) ?? 48_000,
                 channels: max(1, track.channels), bitDepth: track.bitDepth
             )
         }
@@ -634,12 +649,14 @@ struct PackScene: Sendable {
         CaptureTables.forEachFrame(bundleURL: root, camera: main.ref.id) { row in
             aperture = aperture ?? row.number("aperture").flatMap { $0 > 0 ? $0 : nil }
             code = code ?? row.text("timecode")
-            if let t = row.number("t_host"), let d = row.number("focus_dist_m"), d > 0 {
-                focus[Int(((t - main.start) * main.fps).rounded()) + 1] = d
+            if let t = row.number("t_host"), let d = SetReport.distance(row.number("focus_dist_m")),
+               let dt = SafeNumber.double(t - main.start, in: SafeNumber.secondsRange),
+               let offset = SafeNumber.int(dt * main.fps, in: SafeNumber.countRange) {
+                focus[offset + 1] = d
             }
         }
         self.focus = focus
-        timecode = code
+        timecode = PackFrameRate(main.fps).validTimecode(code)
         let lens = LensMapExporter.Lens(bundleURL: root, video: main.ref)
         if let aperture, let card = lens.card, let pixel = card.pixelMM, let k = lens.intrinsics {
             let sensorMM = max(rawWidth, rawHeight) * card.fx * pixel / k.fx
@@ -726,8 +743,9 @@ struct PackScene: Sendable {
         root["sun_is_up"] = sunIsUp
         if let fStop { root["f_stop_36mm"] = fStop }
         if !focus.isEmpty { root["focus_m"] = Dictionary(uniqueKeysWithValues: focus.map { (String($0.key), $0.value) }) }
-        root["timeline_markers"] = markers.map { marker -> [String: Any] in
-            ["frame": Int((marker.seconds * fps).rounded()) + 1, "seconds": marker.seconds, "label": marker.label]
+        root["timeline_markers"] = markers.compactMap { marker -> [String: Any]? in
+            guard let frame = SafeNumber.int(marker.seconds * fps, in: SafeNumber.countRange) else { return nil }
+            return ["frame": frame + 1, "seconds": marker.seconds, "label": marker.label]
         }
         root["sounds"] = sounds.map { sound -> [String: Any] in
             var d: [String: Any] = ["file": sound.path, "title": sound.title, "seconds": sound.seconds]
@@ -759,12 +777,33 @@ struct PackFrameRate: Equatable, Sendable {
         } else if divider == 1 {
             (numerator, denominator) = (whole * 100, 100)
         } else {
-            (numerator, denominator) = (Int((fps * 1000).rounded()), 1000)
+            (numerator, denominator) = (SafeNumber.int(fps * 1000, in: 1...1_000_000) ?? 30_000, 1000)
         }
     }
 
     var fps: Double { Double(numerator) / Double(denominator) }
-    func frames(_ seconds: Double) -> Int { Int((seconds * fps).rounded()) }
+    func frames(_ seconds: Double) -> Int {
+        guard SafeNumber.secondsRange.contains(abs(seconds)) else { return 0 }
+        let limit = SafeNumber.countRange.upperBound
+        return SafeNumber.int(seconds * fps, in: -limit...limit) ?? 0
+    }
+
+    /// Validate the first nonempty value only; later codes belong to later frames.
+    func validTimecode(_ code: String?) -> String? {
+        guard let code, timecodeFrame(code) != nil else { return nil }
+        return code
+    }
+
+    func timecodeFrame(_ code: String) -> Int? {
+        let parts = code.split(maxSplits: 4, omittingEmptySubsequences: false) { $0 == ":" || $0 == ";" }
+        // External clocks supply their own eight-bit frame field, independent of camera FPS.
+        guard parts.count == 4,
+              let h = Int(parts[0]), (0..<24).contains(h),
+              let m = Int(parts[1]), (0..<60).contains(m),
+              let s = Int(parts[2]), (0..<60).contains(s),
+              let f = Int(parts[3]), (0..<max(base, 256)).contains(f) else { return nil }
+        return ((h * 60 + m) * 60 + s) * base + f
+    }
 }
 
 /// Every camera and synced sound, placed by the time of its first frame or sample.
@@ -795,7 +834,7 @@ struct PackTimeline: Sendable {
     var length: Int { ([main] + cameras + sounds).map { $0.start + $0.length }.max() ?? 1 }
 
     init?(_ scene: PackScene) {
-        guard let mainClip = scene.main, mainClip.seconds > 0 else { return nil }
+        guard let mainClip = scene.main, mainClip.seconds > 0, SafeNumber.secondsRange.contains(mainClip.seconds) else { return nil }
         let rate = PackFrameRate(scene.fps)
         self.rate = rate
         name = scene.name
@@ -816,7 +855,9 @@ struct PackTimeline: Sendable {
         let lead = max(0, rate.frames(mainClip.start - earliest))
         func place(_ start: Double) -> Int { max(0, lead + rate.frames(start - mainClip.start)) }
         /// Whole frames only, so a clip never asks for more than its file holds.
-        func length(_ seconds: Double) -> Int { max(1, Int(seconds * rate.fps + 0.05)) }
+        func length(_ seconds: Double) -> Int {
+            SafeNumber.int((seconds * rate.fps + 0.05).rounded(.towardZero), in: 1...SafeNumber.countRange.upperBound) ?? 1
+        }
         func item(_ clip: PackScene.Clip, at start: Int) -> Item {
             Item(path: clip.path, title: clip.title, start: start, length: length(clip.seconds), video: clip)
         }
@@ -832,11 +873,9 @@ struct PackTimeline: Sendable {
             + scene.sounds.filter { !placed.contains($0.path) && $0.seconds > 0 }.map { item($0, at: 0) }
         markers = scene.markers.map { (lead + rate.frames($0.seconds), $0.label) }.filter { $0.frame < lead + main.length }
 
-        let parts = (scene.timecode ?? "").split(whereSeparator: { ":;".contains($0) }).compactMap { Int($0) }
-        if parts.count == 4 {
+        if let frame = scene.timecode.flatMap(rate.timecodeFrame) {
             let day = 86_400 * rate.base
-            let frame = ((parts[0] * 60 + parts[1]) * 60 + parts[2]) * rate.base + parts[3] - lead
-            firstFrame = (frame % day + day) % day
+            firstFrame = ((frame - lead) % day + day) % day
         }
     }
 
@@ -904,7 +943,7 @@ enum TimelineXML {
             // Start and end count timeline frames; in and out count the clip's own frames.
             let rate = item.video.map { PackFrameRate($0.fps) } ?? t.rate
             let own = item.video.map { max(1, rate.frames($0.seconds)) } ?? item.length
-            let out = min(own, max(1, Int((Double(item.length) / t.rate.fps * rate.fps).rounded())))
+            let out = min(own, max(1, rate.frames(Double(item.length) / t.rate.fps)))
             let source = soundTrack.map { "<sourcetrack><mediatype>audio</mediatype><trackindex>\($0)</trackindex></sourcetrack>" }
                 ?? "<sourcetrack><mediatype>video</mediatype></sourcetrack>"
             return "<clipitem id=\"clipitem-\(clipCount)\"><name>\(escape(item.title))</name><enabled>TRUE</enabled><duration>\(own)</duration>\(rateTag(rate))<start>\(item.start)</start><end>\(item.start + item.length)</end><in>0</in><out>\(out)</out>\(file(item))\(source)</clipitem>"
@@ -915,7 +954,7 @@ enum TimelineXML {
         var video = "", audio = ""
         for item in t.cameras + [t.main] { video += track(clip(item)) }
         if usesMovieSound {
-            let channels = t.main.video?.audioTracks.reduce(0, +) ?? 0
+            let channels = SafeNumber.sum(t.main.video?.audioTracks ?? [])
             for index in 0..<min(channels, 16) { audio += track(clip(t.main, soundTrack: index + 1)) }
         } else {
             for item in t.sounds {
@@ -953,7 +992,9 @@ enum TimelineXML {
     // MARK: FCPXML, for Final Cut Pro
 
     static func finalCutPro(_ t: PackTimeline) -> Data {
-        func time(_ frames: Int, _ r: PackFrameRate) -> String { frames == 0 ? "0s" : "\(frames * r.denominator)/\(r.numerator)s" }
+        func time(_ frames: Int, _ r: PackFrameRate) -> String {
+            frames == 0 ? "0s" : "\(SafeNumber.multiply(frames, r.denominator))/\(r.numerator)s"
+        }
         func time(_ frames: Int) -> String { time(frames, t.rate) }
 
         var resources = "    <format id=\"r1\" frameDuration=\"\(time(1))\" width=\"\(t.width)\" height=\"\(t.height)\" colorSpace=\"1-1-1 (Rec. 709)\"/>\n"
@@ -971,7 +1012,7 @@ enum TimelineXML {
                 assets[item.path] = (assetID, formatID)
             } else if let sound = item.sound {
                 count += 1
-                let samples = Int((sound.seconds * Double(sound.sampleRate)).rounded())
+                let samples = SafeNumber.int(sound.seconds * Double(sound.sampleRate)) ?? 0
                 resources += "    <asset id=\"r\(count)\" name=\"\(escape(sound.title))\" start=\"0s\" duration=\"\(samples)/\(sound.sampleRate)s\" hasAudio=\"1\" audioSources=\"1\" audioChannels=\"\(sound.channels)\" audioRate=\"\(sound.sampleRate)\">\(media)</asset>\n"
                 assets[item.path] = ("r\(count)", nil)
             }

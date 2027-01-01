@@ -79,7 +79,7 @@ enum LensMapExporter {
     /// The table spans the distance from the distortion center to the farthest corner of the calibration frame.
     static func radialShift(at radius: Double, table: [Double], maxRadius: Double) -> Double {
         guard let last = table.last, maxRadius > 0 else { return 0 }
-        guard radius < maxRadius else { return last }
+        guard table.count >= 2, radius >= 0, radius < maxRadius else { return last }
         let position = radius / maxRadius * Double(table.count - 1)
         let index = min(Int(position), table.count - 2)
         let fraction = position - Double(index)
@@ -156,7 +156,8 @@ enum LensMapExporter {
             func list(_ key: String) -> [Double] { (card[key] as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.doubleValue } }
             let size = list("reference")
             guard let fx = number("fx"), let fy = number("fy"), let cx = number("cx"), let cy = number("cy"),
-                  fx > 0, fy > 0, size.count >= 2, size[0] > 0, size[1] > 0 else { return nil }
+                  (1...65_536).contains(fx), (1...65_536).contains(fy), size.count >= 2,
+                  (1...65_536).contains(size[0]), (1...65_536).contains(size[1]) else { return nil }
             let center = list("distortion_center")
             (self.fx, self.fy, self.cx, self.cy) = (fx, fy, cx, cy)
             (width, height) = (size[0], size[1])
@@ -188,12 +189,12 @@ enum LensMapExporter {
             let info = (take["cameras"] as? [String: [String: Any]])?[video.id] ?? [:]
             let lenses = SafeJSON.readDictionary(from: bundleURL.appending(path: "lenses.json"))
                 ?? SafeJSON.readDictionary(from: bundleURL.appending(path: "metadata/lenses.json")) ?? [:]
-            rawWidth = video.width
-            rawHeight = video.height
+            rawWidth = SafeNumber.int(video.width, in: SafeNumber.pixelRange) ?? 0
+            rawHeight = SafeNumber.int(video.height, in: SafeNumber.pixelRange) ?? 0
             turn = ParcelExporter.normalizeTurn(video.rotationInFile ?? video.rotation)
             isLiveTracked = video.id == "back" && take["path"] as? String == "live"
             corrected = info["distortion_corrected"] as? Bool
-            stabilization = (info["active_stabilization"] as? NSNumber)?.intValue
+            stabilization = (info["active_stabilization"] as? Int).flatMap { SafeNumber.int($0, in: -1...6) }
 
             type = info["type"] as? String
             if let type {
@@ -215,13 +216,13 @@ enum LensMapExporter {
                     if let x = row.number("fx"), let y = row.number("fy"), let u = row.number("cx"), let v = row.number("cy"), x > 1, y > 1 {
                         fx.append(x); fy.append(y); cx.append(u); cy.append(v)
                     }
-                    if let mode = row.number("stab_mode") {
+                    if let mode = row.integer("stab_mode", in: -1...6) {
                         sawMode = true
-                        if mode != 0 { worstMode = Int(mode) }
+                        if mode != 0 { worstMode = mode }
                     }
                     readout = readout ?? row.number("readout_s")
                     axis = axis ?? row.text("readout_axis")
-                    sign = sign ?? row.number("readout_sign").map { Int($0) }
+                    sign = sign ?? row.integer("readout_sign", in: -1...1)
                 }
                 if sawMode, (stabilization ?? 0) == 0 { stabilization = worstMode }
             }
@@ -231,7 +232,7 @@ enum LensMapExporter {
 
             if let seconds = readout ?? (info["readout_s"] as? NSNumber)?.doubleValue { shutter["readout_s"] = seconds }
             if let axis = axis ?? info["readout_axis"] as? String { shutter["axis"] = axis }
-            if let sign = sign ?? (info["readout_sign"] as? NSNumber)?.intValue { shutter["sign"] = sign }
+            if let sign = sign ?? (info["readout_sign"] as? Int), (-1...1).contains(sign) { shutter["sign"] = sign }
             if let source = info["readout_source"] as? String { shutter["source"] = source }
         }
 
@@ -243,7 +244,8 @@ enum LensMapExporter {
             guard let card else { return "This lens has no calibration in the recording." }
             guard card.distortion.count >= 2, card.undistortion.count >= 2 else { return "This lens has no distortion tables." }
             guard intrinsics != nil else { return "The video has no focal length data." }
-            guard rawWidth > 0, rawHeight > 0 else { return "The video size is unknown." }
+            // Match the EXR encoder's pixel limit before allocating either map.
+            guard rawWidth > 0, rawHeight > 0, rawWidth <= 67_108_864 / rawHeight else { return "The video size is unknown." }
             return nil
         }
     }

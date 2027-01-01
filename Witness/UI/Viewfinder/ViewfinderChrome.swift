@@ -5,9 +5,7 @@ import SwiftUI
 @MainActor
 extension WitnessStore {
     var vfIsAudioCaptureActive: Bool {
-        roomTone.phase == .countdown
-            || roomTone.phase == .recording
-            || isRecordingWildTrack
+        isRecordingWildTrack
             || irSnapshot.phase == .armed
             || irSnapshot.phase == .capturing
             || irSnapshot.phase == .analyzing
@@ -35,7 +33,7 @@ extension WitnessStore {
         return mode == .doItAll && doItAll.active && doItAll.current == .hdri
     }
 
-    /// From the first shot until Done or Cancel, so modes and Tools stay out of the way between shots.
+    /// From the first shot until Done or Cancel, so other controls stay out of the way between shots.
     var vfIsLightSessionOpen: Bool { vfIsLightProbe && hdriProgress.capturedCount > 0 }
 
     /// Something is being captured or saved: every control that could interrupt it is hidden.
@@ -52,22 +50,48 @@ extension WitnessStore {
         let s = effectiveSetup()
         return s[keyPath: s.lead(front: effectiveIsFront(for: s))]
     }
+
+    /// The best guess at it before the lenses are known, so a hidden label already has its final width.
+    var vfExpectedCamera: Setup.Camera {
+        let s = effectiveSetup(), front = effectiveIsFront(for: s)
+        return gear.fittingTwoCameras(s, front: front)[keyPath: s.lead(front: front)]
+    }
+
+    // What the camera screen may show during a launch. Each turns true once, when the real value is in.
+    var vfKnowsLenses: Bool { didDiscoverGear && !vfIsLaunchStaged }
+    var vfKnowsTimeLeft: Bool { telemetry.isRemainingTimeKnown && !vfIsLaunchStaged }
+    var vfKnowsLibrary: Bool { didLoadLibrary && !vfIsLaunchStaged }
+    var vfKnowsProject: Bool { didRestoreProject && !vfIsLaunchStaged }
+
+    /// Only ever true while a launch is staged.
+    var vfIsLaunchStaged: Bool {
+        #if DEBUG || targetEnvironment(simulator)
+        debugLaunchHold != nil
+        #else
+        false
+        #endif
+    }
+}
+
+extension View {
+    /// Keeps the view's place but hides it until its value is known, then fades it in. Nothing else animates.
+    func appears(when isKnown: Bool) -> some View {
+        animation(.easeOut(duration: 0.15)) { $0.opacity(isKnown ? 1 : 0) }
+            .allowsHitTesting(isKnown)
+            .accessibilityHidden(!isKnown)
+    }
+
+    /// The same for glass, which ignores opacity inside a `GlassEffectContainer`.
+    func glass(_ glass: Glass, in shape: some Shape, when isKnown: Bool) -> some View {
+        animation(.easeOut(duration: 0.15)) { $0.glassEffect(isKnown ? glass : .identity, in: shape) }
+    }
 }
 
 extension ScanSubmode {
-    var viewfinderLabel: String {
-        switch self {
-        case .room: "Room"
-        case .lidar: "Mesh"
-        case .object: "Object"
-        case .face: "Face"
-        }
-    }
-
     var viewfinderLine: String {
         switch self {
-        case .room: "Walls, doors, and a floor plan"
-        case .lidar: "Detailed 3D surface"
+        case .room: "Floor plan with walls and doors"
+        case .lidar: "Detailed surface of a space"
         case .object: "3D model of one object"
         case .face: "Expressions and head movement"
         }
@@ -131,7 +155,7 @@ struct GlassTextButton: View {
     }
 }
 
-// MARK: - Segmented Glass Pill (modes and scan types)
+// MARK: - Segmented Glass Pill
 
 struct GlassSegmentedPill<Item: Hashable & Identifiable>: View where Item.ID == String {
     let items: [Item]
@@ -139,24 +163,26 @@ struct GlassSegmentedPill<Item: Hashable & Identifiable>: View where Item.ID == 
     let label: (Item) -> String
     let idPrefix: String
     let accessibilityName: String
-    var isVertical: Bool = false
+    /// Hides the pill in place until its items are known, then fades it in.
+    var isKnown = true
     let onSelect: (Item) -> Void
 
     @Namespace private var selection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let layout = isVertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
-        layout {
+        HStack(spacing: 0) {
             ForEach(items) { item in
                 segment(item)
             }
         }
         .fixedSize()
-        .glassEffect(WT.chromeGlass, in: .rect(cornerRadius: WT.hitMin / 2))
+        .appears(when: isKnown)
+        .glass(WT.chromeGlass, in: .rect(cornerRadius: WT.hitMin / 2), when: isKnown)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(accessibilityName)
         .accessibilityIdentifier("\(idPrefix)_strip")
+        .accessibilityHidden(!isKnown)
     }
 
     private func segment(_ item: Item) -> some View {
@@ -170,8 +196,8 @@ struct GlassSegmentedPill<Item: Hashable & Identifiable>: View where Item.ID == 
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(isOn ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.white.opacity(0.85)))
                 .lineLimit(1)
-                .padding(.horizontal, isVertical ? 13 : 16)
-                .frame(minWidth: WT.hitMin, maxWidth: isVertical ? .infinity : nil, minHeight: WT.hitMin)
+                .padding(.horizontal, 16)
+                .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
                 .background {
                     if isOn {
                         Capsule()
@@ -189,27 +215,11 @@ struct GlassSegmentedPill<Item: Hashable & Identifiable>: View where Item.ID == 
     }
 }
 
-struct ModeStripView: View {
-    let selected: ViewfinderMode
-    var isVertical: Bool = false
-    let onSelect: (ViewfinderMode) -> Void
-
-    var body: some View {
-        GlassSegmentedPill(
-            items: ViewfinderMode.allCases,
-            selected: selected,
-            label: \.label,
-            idPrefix: "vf.mode",
-            accessibilityName: "Mode",
-            isVertical: isVertical,
-            onSelect: onSelect
-        )
-    }
-}
-
 // MARK: - Lens Zoom
 
 struct LensSwitcherPill: View {
+    /// False until the lenses were looked up. Until then the pill is invisible.
+    let isKnown: Bool
     let gear: Gear
     let activeLens: String
     let onSelect: (String) -> Void
@@ -220,6 +230,10 @@ struct LensSwitcherPill: View {
     }
 
     private var lenses: [Lens] {
+        // Never seen. Three lenses take the room most iPhones need, so the Previz pill beside it keeps its size.
+        guard isKnown else {
+            return [("ultra wide", "0.5×"), ("wide", "1×"), ("telephoto", "4×")].map { Lens(id: $0.0, title: $0.1) }
+        }
         let order = ["ultra wide", "wide", "telephoto"]
         return gear.names(front: false)
             .sorted { (order.firstIndex(of: $0) ?? 99) < (order.firstIndex(of: $1) ?? 99) }
@@ -235,6 +249,7 @@ struct LensSwitcherPill: View {
                 label: \.title,
                 idPrefix: "vf.lens",
                 accessibilityName: "Zoom",
+                isKnown: isKnown,
                 onSelect: { onSelect($0.id) }
             )
             .monospacedDigit()
@@ -242,58 +257,141 @@ struct LensSwitcherPill: View {
     }
 }
 
-// MARK: - Format Pill
+// MARK: - Top Bar
 
-/// "4K 30 · 42m". Opens Controls. A yellow dot means the current settings clash.
-struct FormatPill: View {
-    let store: WitnessStore
+/// The project the next take goes into. Opens the Project sheet.
+struct ProjectPill: View {
+    /// False until this launch's project was looked up. Until then the pill only holds its place.
+    let isKnown: Bool
+    /// nil until the first take starts one.
+    let name: String?
     let action: () -> Void
 
+    var body: some View {
+        Button {
+            WT.hapticLight()
+            action()
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "folder")
+                    .font(.footnote.weight(.semibold))
+                Text(name ?? "New Project")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+            }
+            // The primary style on glass would skip the fade.
+            .foregroundStyle(.white)
+            .padding(.leading, 14)
+            .padding(.trailing, 16)
+            .frame(minHeight: WT.hitMin)
+            .contentShape(Capsule())
+            .appears(when: isKnown)
+        }
+        .buttonStyle(.plain)
+        .glass(WT.interactiveGlass, in: .capsule, when: isKnown)
+        .accessibilityLabel("Project")
+        .accessibilityValue(name ?? "New Project")
+        .accessibilityHint("Chooses where your next take goes")
+        .accessibilityIdentifier("vf.project")
+        .allowsHitTesting(isKnown)
+        .accessibilityHidden(!isKnown)
+    }
+}
+
+/// The job that borrowed the viewfinder.
+struct JobTitle: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .padding(.horizontal, 16)
+            .frame(minHeight: WT.hitMin)
+            .glassEffect(WT.chromeGlass, in: .capsule)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("vf.tool_title")
+    }
+}
+
+/// "4K 30 · Log" over the time left. Shows and hides the Pro strip. A yellow dot flags a settings clash or
+/// missing depth.
+struct FormatPill: View {
+    let store: WitnessStore
+    let isOn: Bool
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var remaining: (short: String, spoken: String)? {
+        // Holds the line's place. It is hidden and never spoken.
+        guard store.vfKnowsTimeLeft else { return ("00m left", "") }
         let seconds = store.telemetry.remainingSeconds
         guard seconds.isFinite, seconds > 0, seconds < 36_000 else { return nil }
-        if seconds < 60 { return ("<1m", "less than a minute left") }
+        if seconds < 60 { return ("Under 1m left", "less than a minute left") }
         if seconds < 5_400 {
             let minutes = Int(seconds / 60)
-            return ("\(minutes)m", "\(minutes) minutes left")
+            return ("\(minutes)m left", "\(minutes) minutes left")
         }
         let hours = Int(seconds / 3_600)
         return ("\(hours)h left", "\(hours) hours left")
     }
 
     var body: some View {
-        let picture = store.vfLeadCamera.picture
-        let hasClash = store.currentClash != nil
-        Button(action: action) {
-            HStack(spacing: 7) {
-                if hasClash {
-                    Circle()
-                        .fill(WT.warn)
-                        .frame(width: 7, height: 7)
-                }
+        let isFormatKnown = store.vfKnowsLenses
+        let camera = isFormatKnown ? store.vfLeadCamera : store.vfExpectedCamera
+        let needsAttention = store.controlsNeedAttention
+        Button {
+            WT.hapticSelect()
+            action()
+        } label: {
+            VStack(spacing: 0) {
                 HStack(spacing: 5) {
-                    Text(picture)
-                    if let remaining {
-                        Text("· \(remaining.short)")
-                            .fontWeight(.regular)
-                            .foregroundStyle(Color.white.opacity(0.8))
+                    if needsAttention {
+                        Circle()
+                            .fill(WT.warn)
+                            .frame(width: 6, height: 6)
                     }
+                    Text("\(camera.picture) · \(camera.colour.name)")
+                        .font(.footnote.weight(.semibold))
+                        // The primary style on glass would skip the fade.
+                        .foregroundStyle(.white)
+                        .appears(when: isFormatKnown)
                 }
-                .lineLimit(1)
-                .fixedSize()
+                if let remaining {
+                    Text(remaining.short)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Color.white.opacity(0.8))
+                        .appears(when: store.vfKnowsTimeLeft)
+                }
             }
-            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize()
             .monospacedDigit()
             .foregroundStyle(.primary)
             .padding(.horizontal, 15)
             .frame(minHeight: WT.hitMin)
+            .background {
+                if isOn {
+                    Capsule()
+                        .fill(Color.white.opacity(0.22))
+                        .padding(4)
+                }
+            }
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .glassEffect(WT.interactiveGlass, in: .capsule)
-        .accessibilityLabel("Video format \(picture)")
-        .accessibilityValue([remaining?.spoken, hasClash ? "Settings need attention" : nil].compactMap { $0 }.joined(separator: ", "))
-        .accessibilityHint("Opens Controls")
+        // With hours of room the second line goes, and the first one settles in the middle.
+        .animation(reduceMotion ? nil : WT.quick, value: remaining == nil)
+        .accessibilityLabel(isFormatKnown ? "Video format \(camera.picture), \(camera.colour.name)" : "Video format")
+        .accessibilityValue(
+            [store.vfKnowsTimeLeft ? remaining?.spoken : nil, needsAttention ? "Settings need attention" : nil]
+                .compactMap { $0 }.joined(separator: ", ")
+        )
+        .accessibilityHint(isOn ? "Hides the pro controls" : "Shows the pro controls")
+        .accessibilityAddTraits(isOn ? .isSelected : [])
         .accessibilityIdentifier("vf.status_pill")
     }
 }
@@ -367,6 +465,8 @@ struct ViewfinderMessage: Equatable {
     var actionID: String? = nil
     /// Goes away by itself, or with a tap.
     var isTemporary = false
+    /// How long it stays when nobody taps it.
+    var seconds: Double = 4
 }
 
 struct MessagePill: View {
@@ -398,11 +498,17 @@ struct MessagePill: View {
                     Text(label)
                         .fontWeight(.semibold)
                         .foregroundStyle(.primary)
+                        .padding(.leading, 11)
                         .frame(minWidth: WT.hitMin, minHeight: WT.hitMin)
+                        .overlay(alignment: .leading) {
+                            Rectangle()
+                                .fill(WT.hairlineStrong)
+                                .frame(width: 1, height: 18)
+                        }
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityIdentifier(id == "retry_session" ? "vf.session_retry" : "vf.message_action")
+                .accessibilityIdentifier("vf.message_action")
             }
         }
         .font(.subheadline.weight(.medium))
@@ -417,7 +523,7 @@ struct MessagePill: View {
         .task(id: message.id) {
             guard message.isTemporary else { return }
             AccessibilityNotification.Announcement(message.text).post()
-            try? await Task.sleep(for: .seconds(4))
+            try? await Task.sleep(for: .seconds(message.seconds))
             if !Task.isCancelled { onDismiss() }
         }
     }
@@ -539,7 +645,6 @@ struct GuidedStepsView: View {
         case .hdri: "Capture the light"
         case .take: "Film the take"
         case .cleanPlate: "Clean plate"
-        case .roomTone: "Room tone"
         }
         return "\(state.currentIndex + 1) of \(state.steps.count) · \(name)"
     }
@@ -551,7 +656,6 @@ struct GuidedStepsView: View {
         case .hdri: "Stand where your subject will be."
         case .take: nil
         case .cleanPlate: "Clear the frame and hold steady."
-        case .roomTone: "Keep everyone quiet for a few seconds."
         }
     }
 }
@@ -636,7 +740,8 @@ struct PostTakeToast: View {
             dragX = 0
             // Someone using VoiceOver needs time to reach it, so it waits for them.
             guard !UIAccessibility.isVoiceOverRunning else { return }
-            try? await Task.sleep(for: .seconds(max(2, banner.expiresAt.timeIntervalSinceNow)))
+            // The floor is for one that waited behind a card.
+            try? await Task.sleep(for: .seconds(max(4, banner.expiresAt.timeIntervalSinceNow)))
             if !Task.isCancelled { onDismiss() }
         }
         .accessibilityElement(children: .contain)
@@ -1001,11 +1106,10 @@ struct RecordButton: View {
         /// White core with progress around it.
         case photoProgress(Double)
         case stop
-        /// Red square with progress around it.
-        case stopProgress(Double)
         /// Everything is captured; the next press finishes.
         case finish
-        case wait(label: String)
+        /// Disabled. Without a spinner when nothing is on its way.
+        case wait(label: String, isWorking: Bool = true)
     }
 
     let look: Look
@@ -1014,7 +1118,7 @@ struct RecordButton: View {
 
     private var progress: Double? {
         switch look {
-        case .photoProgress(let p), .stopProgress(let p): min(max(p.isFinite ? p : 0, 0), 1)
+        case .photoProgress(let p): min(max(p.isFinite ? p : 0, 0), 1)
         case .finish: 1
         case .record, .photo, .stop, .wait: nil
         }
@@ -1022,7 +1126,7 @@ struct RecordButton: View {
 
     private var isStop: Bool {
         switch look {
-        case .stop, .stopProgress: true
+        case .stop: true
         case .record, .photo, .photoProgress, .finish, .wait: false
         }
     }
@@ -1032,9 +1136,14 @@ struct RecordButton: View {
         return false
     }
 
+    private var isSpinning: Bool {
+        if case .wait(_, let isWorking) = look { return isWorking }
+        return false
+    }
+
     private var coreColor: Color {
         switch look {
-        case .record, .stop, .stopProgress: WT.tally
+        case .record, .stop: WT.tally
         case .photo, .photoProgress, .finish: .white
         case .wait: .white.opacity(0.14)
         }
@@ -1044,9 +1153,9 @@ struct RecordButton: View {
         switch look {
         case .record: "Record"
         case .photo, .photoProgress: "Take photo"
-        case .stop, .stopProgress: "Stop"
+        case .stop: "Stop"
         case .finish: "Finish"
-        case .wait(let label): label
+        case .wait(let label, _): label
         }
     }
 
@@ -1075,7 +1184,7 @@ struct RecordButton: View {
                         .font(.system(size: 24, weight: .bold))
                         .foregroundStyle(.black)
                 }
-                if isWaiting {
+                if isSpinning {
                     ProgressView()
                         .tint(.white)
                 }
@@ -1097,10 +1206,14 @@ struct RecordButton: View {
 // MARK: - Library Thumbnail
 
 struct LibraryThumbButton: View {
+    /// False until the recordings were read once. Until then the tile stays plain.
+    let isKnown: Bool
     let thumbnail: UIImage?
     let count: Int
     let autoSaveProgress: Double?
     let hasRecovery: Bool
+    /// Another device is copying takes off this one.
+    let isSharing: Bool
     let action: () -> Void
 
     var body: some View {
@@ -1108,15 +1221,18 @@ struct LibraryThumbButton: View {
         Button(action: action) {
             ZStack {
                 Color(white: 0.16)
-                if let thumbnail {
-                    Image(uiImage: thumbnail)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    Image(systemName: "film.stack")
-                        .font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.85))
+                Group {
+                    if let thumbnail {
+                        Image(uiImage: thumbnail)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Image(systemName: "film.stack")
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
                 }
+                .appears(when: isKnown)
                 if let autoSaveProgress {
                     Color.black.opacity(0.55)
                     Circle()
@@ -1133,9 +1249,9 @@ struct LibraryThumbButton: View {
             .clipShape(shape)
             .overlay { shape.strokeBorder(.white.opacity(0.15), lineWidth: 1) }
             .overlay(alignment: .topTrailing) {
-                if hasRecovery {
+                if hasRecovery || isSharing {
                     Circle()
-                        .fill(WT.warn)
+                        .fill(hasRecovery ? WT.warn : WT.ok)
                         .frame(width: 10, height: 10)
                         .offset(x: 3, y: -3)
                 }
@@ -1144,8 +1260,13 @@ struct LibraryThumbButton: View {
         }
         .buttonStyle(WitnessPressStyle())
         .accessibilityLabel("Library")
-        .accessibilityValue(count == 0 ? "Empty" : "\(count) \(count == 1 ? "recording" : "recordings")")
+        .accessibilityValue([spokenCount, isSharing ? "sharing takes" : nil].compactMap { $0 }.joined(separator: ", "))
         .accessibilityIdentifier("vf.library")
+    }
+
+    private var spokenCount: String? {
+        guard isKnown else { return nil }
+        return count == 0 ? "Empty" : "\(count) \(count == 1 ? "recording" : "recordings")"
     }
 }
 
@@ -1176,20 +1297,26 @@ struct CameraControl: View {
 
 // MARK: - Shutter Dock
 
-/// Library, shutter and camera control. In landscape the same controls stack beside the picture,
-/// with the mode strip above the shutter.
+/// Library, shutter and camera control. In landscape the same controls stack beside the picture.
 struct ShutterDockView: View {
     let store: WitnessStore
     let router: WitnessRouter
     let isVertical: Bool
-    var showsModeStrip: Bool = false
+    /// A card over the picture says what is wrong.
+    let isCameraDown: Bool
+    /// The start the picture waits for, so the spinner here keeps the same time as the one there.
+    let pictureWait: MainViewfinderView.PictureWait
     let onToggleRide: () -> Void
+
+    private struct Wait: Equatable {
+        var isPreparing: Bool
+        var picture: MainViewfinderView.PictureWait
+    }
 
     @State private var showPreparingSpinner = false
 
     private var isAudioStep: Bool {
         store.mode == .audio
-            || (store.mode == .doItAll && store.doItAll.active && store.doItAll.current == .roomTone)
     }
 
     private var isPhotoMode: Bool {
@@ -1198,8 +1325,18 @@ struct ShutterDockView: View {
     }
 
     private var isSessionPreparing: Bool {
-        store.phase == .idle && !store.isSessionReady && store.sessionError == nil
-            && !store.isSimulated && !isAudioStep
+        guard store.phase == .idle, !isShutterOff, !isAudioStep else { return false }
+        if store.isTrackedPreviewStarting || store.isObjectScanStarting || store.vfIsLaunchStaged { return true }
+        return !store.isSessionReady && !store.isSimulated
+    }
+
+    /// A scan that is already running can still be stopped and saved.
+    private var isShutterOff: Bool {
+        guard isCameraDown, !isAudioStep, !store.vfIsNativeScanActive else { return false }
+        switch store.phase {
+        case .idle, .between: return true
+        default: return false
+        }
     }
 
     private var isLightComplete: Bool {
@@ -1221,7 +1358,7 @@ struct ShutterDockView: View {
         case .capturingPhoto(let fraction, _):
             return .photoProgress(store.vfIsLightProbe ? store.hdriProgress.coverageFraction : fraction)
         case .between:
-            return .record
+            return isShutterOff ? .wait(label: "Camera not ready", isWorking: false) : .record
         case .idle:
             return idleLook
         }
@@ -1230,6 +1367,10 @@ struct ShutterDockView: View {
     private var idleLook: RecordButton.Look {
         if isAudioStep { return audioLook }
         if isPhotoMode && store.hdriProgress.isStitching { return .wait(label: "Working") }
+        if isShutterOff { return .wait(label: "Camera not ready", isWorking: false) }
+        if store.mode == .scan, store.scanSubmode == .room, store.isRoomScanStarting {
+            return .wait(label: "Starting the room scan")
+        }
         if isSessionPreparing && showPreparingSpinner { return .wait(label: "Getting ready") }
         if isPhotoMode {
             if isLightComplete { return .finish }
@@ -1253,10 +1394,6 @@ struct ShutterDockView: View {
     }
 
     private var audioLook: RecordButton.Look {
-        if store.roomTone.phase == .recording || store.roomTone.phase == .countdown {
-            let target = store.roomTone.targetSeconds
-            return .stopProgress(target > 0 ? store.roomTone.elapsedSeconds / target : 0)
-        }
         if store.isRecordingWildTrack || store.irSnapshot.phase == .armed || store.irSnapshot.phase == .capturing {
             return .stop
         }
@@ -1264,7 +1401,7 @@ struct ShutterDockView: View {
     }
 
     private var isShutterDisabled: Bool {
-        if isSessionPreparing { return true }
+        if isSessionPreparing || isShutterOff { return true }
         guard store.phase == .idle, store.mode == .scan else { return false }
         if !store.gear.supports(store.scanSubmode) { return true }
         return store.scanSubmode == .object
@@ -1284,7 +1421,7 @@ struct ShutterDockView: View {
             }
         }
         .disabled(isShutterDisabled)
-        .opacity(isShutterDisabled ? 0.45 : 1)
+        .animation(.easeOut(duration: 0.15)) { $0.opacity(isShutterDisabled ? 0.45 : 1) }
     }
 
     // MARK: Layout
@@ -1294,11 +1431,6 @@ struct ShutterDockView: View {
             if isVertical {
                 VStack(spacing: 8) {
                     VStack(spacing: 8) {
-                        if showsModeStrip {
-                            ModeStripView(selected: store.viewfinderMode, isVertical: true) {
-                                store.backend?.selectViewfinderMode($0)
-                            }
-                        }
                         trailingActions
                     }
                     .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
@@ -1329,10 +1461,19 @@ struct ShutterDockView: View {
             }
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-        .task(id: isSessionPreparing) {
-            showPreparingSpinner = false
-            guard isSessionPreparing else { return }
-            try? await Task.sleep(for: .milliseconds(350))
+        .task(id: Wait(isPreparing: isSessionPreparing, picture: pictureWait)) {
+            guard isSessionPreparing, !pictureWait.isAway else {
+                showPreparingSpinner = false
+                return
+            }
+            // A new start after a long wait keeps the spinner.
+            guard !showPreparingSpinner else { return }
+            #if DEBUG || targetEnvironment(simulator)
+            // A launch staged for good stays at its first moment.
+            if store.debugLaunchHold == .infinity { return }
+            #endif
+            // Longer than a normal launch or switch, which go straight from dim to ready.
+            try? await Task.sleep(for: .seconds(1.25))
             if !Task.isCancelled { showPreparingSpinner = true }
         }
     }
@@ -1359,16 +1500,24 @@ struct ShutterDockView: View {
         case .idle, .preparing, .saving, .processing:
             if store.vfIsNativeScanActive {
                 GlassTextButton(title: "Cancel", id: isRoomScanOpen ? "roomplan.cancel" : "obj.cancel") {
-                    if isRoomScanOpen { store.backend?.roomPlanCancel() } else { store.backend?.objectCaptureCancel() }
+                    if isRoomScanOpen {
+                        store.backend?.roomPlanCancel()
+                        // Room has no picture of its own between scans, so staying would leave a black screen.
+                        if store.toolCapture == .roomScan { store.backend?.endToolCapture() }
+                    } else {
+                        store.backend?.objectCaptureCancel()
+                    }
                 }
             } else if store.vfIsLightSessionOpen {
                 lightCancelButton.disabled(store.phase != .idle)
             } else if !store.vfIsAudioCaptureActive {
                 LibraryThumbButton(
+                    isKnown: store.vfKnowsLibrary,
                     thumbnail: store.latestThumbnail,
                     count: store.recordings.count,
                     autoSaveProgress: store.autoSaveProgress,
-                    hasRecovery: !store.recoveries.isEmpty
+                    hasRecovery: !store.recoveries.isEmpty,
+                    isSharing: store.offload.isRunning
                 ) { router.openLibrary() }
             }
         }

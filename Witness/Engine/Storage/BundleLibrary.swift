@@ -2,8 +2,43 @@ import Foundation
 import AVFoundation
 import simd
 
-/// Async off-main-thread scanner, reader, and mutator for v1 and v2.1 `.witness` bundles.
+/// Async off-main-thread scanner, reader, and mutator for v1 and v2 `.witness` bundles.
 enum BundleLibrary {
+    static let schemaMinor = 2
+
+    /// Guided scans request a "take", and Mesh and Face share the "scan" part.
+    enum CaptureOutput {
+        case video, mesh, face
+        private var paths: [String] {
+            switch self {
+            case .video: ["take/back.mov", "take/face.mov", "take/room.mov"]
+            case .mesh: [
+                "scan/room.mov", "scan/path.csv", "scan/room.obj", "scan/room_colored.ply", "scan/info.json",
+                "scan/lighting.csv", "scan/drops.csv", "scan/world.arexperience", "scan/room_depth.bin",
+                "scan/room_depth.csv", "scan/room_depth_camera.json", "scan/room_depth_confidence.bin",
+                "scan/room_depth_confidence.csv", "scan/face.csv", "scan/face_vertices.f32", "scan/face_topology.json",
+                "scan/keyframes/keyframes.json", "scan/keyframes/frame_0000.jpg",
+            ]
+            case .face: ["scan/face/face.csv", "scan/face/face_vertices.f32", "scan/face/face_topology.json",
+                         "scan/face/neutral.obj", "scan/face/info.json"]
+            }
+        }
+
+        func wouldOverwrite(_ exists: (String) -> Bool) -> Bool { paths.contains(where: exists) }
+        func wouldOverwrite(in root: URL) -> Bool {
+            wouldOverwrite { FileManager.default.fileExists(atPath: root.appending(path: $0).path) }
+        }
+
+        var scanFolders: [String] { ["scan", self == .face ? "scan/face" : "scan/keyframes"] }
+
+        func addedScanPaths(before: Set<String>, after: Set<String>) -> [String] {
+            let owned = Set(paths + scanFolders)
+            return after.subtracting(before).filter {
+                owned.contains($0) || (self == .mesh && $0.hasPrefix("scan/keyframes/frame_") && $0.hasSuffix(".jpg"))
+            }.sorted(by: >) // Children before their folders.
+        }
+    }
+
     static func writeSurvey(points: [SurveyPoint], cameraHeightM: Double?, to dir: URL) async throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var dict: [String: Any] = ["points": points.compactMap(SafeJSON.dictionary(from:))]
@@ -27,6 +62,48 @@ enum BundleLibrary {
 
     // MARK: - Scanning
 
+    private static func integer(_ value: Any?, in range: ClosedRange<Int> = SafeNumber.countRange) -> Int? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), let i = n as? Int else { return nil }
+        return SafeNumber.int(i, in: range)
+    }
+
+    private static func number(_ value: Any?, in range: ClosedRange<Double>) -> Double? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        return SafeNumber.double(n.doubleValue, in: range)
+    }
+
+    private static func dropCounts(_ info: [String: Any], _ takeInfo: [String: Any]?) -> [String: Int] {
+        for raw in [info["drops_by_stream"], takeInfo?["drops_by_stream"]] {
+            guard let dict = raw as? [String: Any] else { continue }
+            let counts = dict.compactMapValues { integer($0) }
+            if !counts.isEmpty || dict.isEmpty { return counts }
+        }
+        return [:]
+    }
+
+    /// Limit text layout work even for a single grapheme with thousands of combining marks.
+    private static func displayText(_ text: String) -> String {
+        let bytes = text.utf8
+        guard bytes.count > 4096 else { return text }
+        var end = bytes.index(bytes.startIndex, offsetBy: 4096)
+        while bytes[end] & 0xC0 == 0x80 { end = bytes.index(before: end) }
+        return String(decoding: bytes[..<end], as: UTF8.self)
+    }
+
+    private static let videoCandidates: [(id: String, label: String, rel: String)] = [
+        ("face", "Front (Face)", "take/face.mov"),
+        ("back", "Back (Main)", "take/back.mov"),
+        ("room", "Room (Witness)", "take/room.mov"),
+        ("scan", "3D Scan Video", "scan/room.mov"),
+    ]
+
+    private static func videoURL(_ rel: String?, in bundle: URL, minBytes: Int64 = 256) -> URL? {
+        guard let rel, videoCandidates.contains(where: { $0.rel == rel }) else { return nil }
+        let url = bundle.appending(path: rel)
+        guard BundleFile.isDirectory(url.deletingLastPathComponent()), BundleFile.isRegular(url, minBytes: minBytes) else { return nil }
+        return url
+    }
+
     static func scan(roots: [(url: URL, isExternal: Bool)], excluding activeURL: URL? = nil) async -> [RecordingBundle] {
         let excluded = activeURL?.standardizedFileURL.resolvingSymlinksInPath().path
         return await Task.detached(priority: .userInitiated) {
@@ -40,9 +117,9 @@ enum BundleLibrary {
                     options: [.skipsHiddenFiles]
                 ) else { continue }
                 for url in items where url.pathExtension.lowercased() == "witness" {
+                    guard BundleFile.isDirectory(url) else { continue }
                     let std = url.standardizedFileURL.resolvingSymlinksInPath().path
                     guard std != excluded, seen.insert(std).inserted else { continue }
-                    guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
                     if let b = readBundleSync(at: url, isExternal: isExt) {
                         out.append(b)
                     }
@@ -63,18 +140,17 @@ enum BundleLibrary {
 
     static func readBundleSync(at url: URL, isExternal: Bool = false) -> RecordingBundle? {
         let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return nil }
+        guard BundleFile.isDirectory(url) else { return nil }
 
         let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .creationDateKey]
         let keySet = Set(keys)
-        var totalSize: Int64 = 0
+        var totalSize = 0
         if let e = fm.enumerator(at: url, includingPropertiesForKeys: keys, options: []) {
             for case let f as URL in e {
                 guard let vals = try? f.resourceValues(forKeys: keySet),
                       vals.isSymbolicLink != true,
                       vals.isRegularFile == true else { continue }
-                totalSize += Int64(vals.fileSize ?? 0)
+                totalSize = SafeNumber.add(totalSize, vals.fileSize ?? 0)
             }
         }
 
@@ -99,14 +175,14 @@ enum BundleLibrary {
             return sz >= minBytes
         }
 
-        let hasFaceMov = existsNonEmpty("take/face.mov", minBytes: 256)
-        let hasBackMov = existsNonEmpty("take/back.mov", minBytes: 256)
-        let hasRoomMov = existsNonEmpty("take/room.mov", minBytes: 256)
-        let hasScanMov = existsNonEmpty("scan/room.mov", minBytes: 256)
+        let hasFaceMov = videoURL("take/face.mov", in: url) != nil
+        let hasBackMov = videoURL("take/back.mov", in: url) != nil
+        let hasRoomMov = videoURL("take/room.mov", in: url) != nil
+        let hasScanMov = videoURL("scan/room.mov", in: url) != nil
         let hasVideo = hasFaceMov || hasBackMov || hasRoomMov || hasScanMov
 
         let primaryRel: String? = {
-            if let mv = info["main_video"] as? String, existsNonEmpty(mv, minBytes: 256) { return mv }
+            if let mv = info["main_video"] as? String, videoURL(mv, in: url) != nil { return mv }
             if mainKind == "phone front", hasFaceMov { return "take/face.mov" }
             if mainKind == "phone back", hasBackMov { return "take/back.mov" }
             if mainKind == "other camera", hasRoomMov { return "take/room.mov" }
@@ -133,10 +209,12 @@ enum BundleLibrary {
         let hasDepth = existsNonEmpty("take/face_depth.bin", minBytes: 4) || existsNonEmpty("take/room_depth.bin", minBytes: 4) || existsNonEmpty("scan/room_depth.bin", minBytes: 4)
         // Only count exportable HDRI files here (preview-only `env_preview.png` and unstitched
         // `hdri/brackets/` are still protected from deletion inside `isEmptyBundle(_:)`).
+        let hasEnvironmentEXR = existsNonEmpty("hdri/env.exr")
+        let hasProbeEXR = existsNonEmpty("hdri/probe.exr")
         let hasHDRI = (info["has_hdri"] as? Bool ?? false)
-            || existsNonEmpty("hdri/env.exr")
+            || hasEnvironmentEXR
             || existsNonEmpty("hdri/env.hdr")
-            || existsNonEmpty("hdri/probe.exr")
+            || hasProbeEXR
             || existsNonEmpty("hdri/probe.hdr")
         let hasRoomTone = (info["has_room_tone"] as? Bool ?? false) || existsNonEmpty("audio/room_tone.wav", minBytes: 45)
         let hasIR = (info["has_ir"] as? Bool ?? false) || hasMatchingFile(in: url.appending(path: "audio"), prefix: "ir_", ext: "wav")
@@ -153,25 +231,21 @@ enum BundleLibrary {
         let hasFaceScan = (info["has_face_scan"] as? Bool ?? false) || existsNonEmpty("scan/face/face.csv") || existsNonEmpty("scan/face/neutral.obj")
         let hasManifest = existsNonEmpty(ManifestEngine.filename)
 
-        let duration = (info["take_seconds"] as? NSNumber)?.doubleValue
-            ?? (info["seconds"] as? NSNumber)?.doubleValue
-            ?? (takeInfo?["seconds"] as? NSNumber)?.doubleValue
-            ?? (scanInfo?["seconds"] as? NSNumber)?.doubleValue
+        let duration = number(info["take_seconds"], in: SafeNumber.secondsRange)
+            ?? number(info["seconds"], in: SafeNumber.secondsRange)
+            ?? number(takeInfo?["seconds"], in: SafeNumber.secondsRange)
+            ?? number(scanInfo?["seconds"], in: SafeNumber.secondsRange)
             ?? 0
 
-        let dropsByStream = (info["drops_by_stream"] as? [String: Int])
-            ?? (takeInfo?["drops_by_stream"] as? [String: Int])
-            ?? [:]
+        let dropsByStream = dropCounts(info, takeInfo)
         let droppedTotal: Int = {
-            if !dropsByStream.isEmpty { return dropsByStream.values.reduce(0, +) }
-            let base = (info["dropped"] as? NSNumber)?.intValue
-                ?? (takeInfo?["dropped"] as? NSNumber)?.intValue
-                ?? 0
-            let mainD = (takeInfo?["main_dropped"] as? NSNumber)?.intValue ?? 0
+            if !dropsByStream.isEmpty { return SafeNumber.sum(dropsByStream.values) }
+            let base = integer(info["dropped"]) ?? integer(takeInfo?["dropped"]) ?? 0
+            let mainD = integer(takeInfo?["main_dropped"]) ?? 0
             return max(base, mainD)
         }()
         let mainDropped = dropsByStream[primaryRole]
-            ?? (takeInfo?["main_dropped"] as? NSNumber)?.intValue
+            ?? integer(takeInfo?["main_dropped"])
             ?? (mainKind == "other camera" ? (dropsByStream["room"] ?? 0) : 0)
 
         let unfinished = info["unfinished"] as? Bool ?? false
@@ -225,15 +299,15 @@ enum BundleLibrary {
             name: name,
             date: date,
             title: title,
-            modeName: modeName,
-            mainKind: mainKind,
+            modeName: displayText(modeName),
+            mainKind: displayText(mainKind),
             parts: parts,
-            durationSeconds: duration.isFinite ? max(0, duration) : 0,
-            sizeBytes: totalSize,
-            formatSummary: formatSummary,
+            durationSeconds: duration,
+            sizeBytes: Int64(totalSize),
+            formatSummary: displayText(formatSummary),
             health: healthGrade,
-            healthSummary: healthSummary,
-            verdictWord: verdictWord,
+            healthSummary: displayText(healthSummary),
+            verdictWord: verdictWord.map(displayText),
             droppedTotal: max(0, droppedTotal),
             mainDropped: max(0, mainDropped),
             unfinished: unfinished,
@@ -253,16 +327,17 @@ enum BundleLibrary {
             hasRoomPlan: hasRoomPlan,
             hasFaceScan: hasFaceScan,
             hasManifest: hasManifest,
-            slateCode: slateCode,
+            slateCode: slateCode.map(displayText),
             notes: notes,
             primaryVideoURL: primaryVideoURL,
             primaryColorSpace: primaryColor,
-            hasBothCameras: fm.fileExists(atPath: url.appending(path: "take/face.mov").path)
-                && (fm.fileExists(atPath: url.appending(path: "take/room.mov").path)
-                    || fm.fileExists(atPath: url.appending(path: "take/back.mov").path)),
+            hasBothCameras: hasFaceMov && (hasRoomMov || hasBackMov),
             scriptID: scriptText(info["script_id"]),
-            scriptTitle: scriptText(info["script_title"]),
-            scriptTakeNumber: scriptTakeNumber(info["script_take_number"])
+            scriptTitle: scriptText(info["script_title"]).map(displayText),
+            scriptTakeNumber: scriptTakeNumber(info["script_take_number"]),
+            projectID: scriptText(info["project_id"]),
+            projectName: scriptText(info["project_name"]).map(displayText),
+            hasScanLighting: hasProbeEXR && !hasEnvironmentEXR
         )
     }
 
@@ -281,28 +356,18 @@ enum BundleLibrary {
         let scanInfo = SafeJSON.readDictionary(from: url.appending(path: "scan/info.json")) ?? [:]
         let audioInfo = SafeJSON.readDictionary(from: url.appending(path: "audio/info.json")) ?? [:]
         let cameras = takeInfo["cameras"] as? [String: [String: Any]] ?? [:]
-        let dropsByStream = (info["drops_by_stream"] as? [String: Int])
-            ?? (takeInfo["drops_by_stream"] as? [String: Int])
-            ?? [:]
+        let dropsByStream = dropCounts(info, takeInfo)
 
         // Videos
-        let videoCandidates: [(id: String, label: String, rel: String)] = [
-            ("face", "Front (Face)", "take/face.mov"),
-            ("back", "Back (Main)", "take/back.mov"),
-            ("room", "Room (Witness)", "take/room.mov"),
-            ("scan", "3D Scan Video", "scan/room.mov"),
-        ]
         var videos: [VideoStreamRef] = []
         var explicitDropVideoIDs = Set<String>()
         for c in videoCandidates {
-            let vURL = url.appending(path: c.rel)
-            let sz = (try? fm.attributesOfItem(atPath: vURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-            guard sz > 256 else { continue }
+            guard let vURL = videoURL(c.rel, in: url, minBytes: 257) else { continue }
             let camDict = c.id == "scan" ? nil : cameras[c.id]
-            var w = (camDict?["width"] as? NSNumber)?.intValue ?? 0
-            var h = (camDict?["height"] as? NSNumber)?.intValue ?? 0
-            var fps = (camDict?["fps"] as? NSNumber)?.doubleValue
-                ?? (c.id == "scan" ? (scanInfo["fps"] as? NSNumber)?.doubleValue : (takeInfo["fps"] as? NSNumber)?.doubleValue)
+            var w = integer(camDict?["width"], in: SafeNumber.pixelRange) ?? 0
+            var h = integer(camDict?["height"], in: SafeNumber.pixelRange) ?? 0
+            var fps = number(camDict?["fps"], in: SafeNumber.fpsRange)
+                ?? number(c.id == "scan" ? scanInfo["fps"] : takeInfo["fps"], in: SafeNumber.fpsRange)
                 ?? 0
             var codec = camDict?["codec"] as? String ?? ""
             let hasColor = (camDict?["color_space"] as? String).flatMap(ColorDescriptor.Space.init(rawValue:)) != nil
@@ -324,11 +389,12 @@ enum BundleLibrary {
                 let asset = AVURLAsset(url: vURL)
                 if let vt = try? await asset.loadTracks(withMediaType: .video).first {
                     if let (nat, rate, xf, fds) = try? await vt.load(.naturalSize, .nominalFrameRate, .preferredTransform, .formatDescriptions) {
-                        if w == 0 { w = Int(nat.width) }
-                        if h == 0 { h = Int(nat.height) }
-                        if fps <= 0, rate > 0 { fps = Double(rate) }
+                        if w == 0 { w = SafeNumber.int(Double(nat.width.rounded(.towardZero)), in: SafeNumber.pixelRange) ?? 0 }
+                        if h == 0 { h = SafeNumber.int(Double(nat.height.rounded(.towardZero)), in: SafeNumber.pixelRange) ?? 0 }
+                        if fps <= 0 { fps = SafeNumber.double(Double(rate), in: SafeNumber.fpsRange) ?? 0 }
                         if !hasRot {
-                            rot = (Int((atan2(xf.b, xf.a) * 180.0 / .pi).rounded()) + 360) % 360
+                            let angle = Double(atan2(xf.b, xf.a)) * 180.0 / .pi
+                            rot = ((SafeNumber.int(angle, in: -180...180) ?? 0) + 360) % 360
                         }
                         if let fd = fds.first {
                             let desc = ColorDescriptor.inspect(formatDescription: fd, hint: hasColor ? color : nil)
@@ -348,13 +414,13 @@ enum BundleLibrary {
             if codec.isEmpty { codec = "HEVC" }
 
             let frameCount: Int = {
-                if let wf = (camDict?["written_frames"] as? NSNumber)?.intValue { return wf }
-                if c.id == "scan" { return (scanInfo["frames"] as? NSNumber)?.intValue ?? 0 }
-                return (takeInfo["\(c.id)_frames"] as? NSNumber)?.intValue ?? 0
+                if let wf = integer(camDict?["written_frames"]) { return wf }
+                if c.id == "scan" { return integer(scanInfo["frames"]) ?? 0 }
+                return integer(takeInfo["\(c.id)_frames"]) ?? 0
             }()
             let explicitDrop = dropsByStream[c.id]
-                ?? (camDict?["dropped_frames"] as? NSNumber)?.intValue
-                ?? (c.id == "scan" ? (scanInfo["dropped"] as? NSNumber)?.intValue : nil)
+                ?? integer(camDict?["dropped_frames"])
+                ?? (c.id == "scan" ? integer(scanInfo["dropped"]) : nil)
             if explicitDrop != nil { explicitDropVideoIDs.insert(c.id) }
             let droppedCount = explicitDrop ?? 0
             let isMain = fresh.primaryVideoURL?.standardizedFileURL.resolvingSymlinksInPath() == vURL.standardizedFileURL.resolvingSymlinksInPath()
@@ -371,9 +437,9 @@ enum BundleLibrary {
 
         // Legacy v1 fallback: when `drops_by_stream` and per-camera `dropped_frames` are absent,
         // distribute `take/info.json` `main_dropped` and remaining `dropped` so Inspector matches Library.
-        let legacyMainDropped = (takeInfo["main_dropped"] as? NSNumber)?.intValue ?? 0
+        let legacyMainDropped = integer(takeInfo["main_dropped"]) ?? 0
         let legacyTotalDropped = max(
-            (info["dropped"] as? NSNumber)?.intValue ?? (takeInfo["dropped"] as? NSNumber)?.intValue ?? 0,
+            integer(info["dropped"]) ?? integer(takeInfo["dropped"]) ?? 0,
             legacyMainDropped
         )
         if dropsByStream.isEmpty, legacyTotalDropped > 0 {
@@ -381,13 +447,13 @@ enum BundleLibrary {
                let mainIdx = videos.firstIndex(where: { $0.isMain && $0.id != "scan" && !explicitDropVideoIDs.contains($0.id) }) {
                 videos[mainIdx].droppedCount = legacyMainDropped
             }
-            let accounted = videos.reduce(0) { $0 + $1.droppedCount }
-            let remaining = max(0, legacyTotalDropped - accounted)
+            let accounted = SafeNumber.sum(videos.map(\.droppedCount))
+            let remaining = max(0, SafeNumber.subtract(legacyTotalDropped, accounted))
             if remaining > 0,
                let idx = videos.firstIndex(where: { !$0.isMain && $0.id != "scan" && !explicitDropVideoIDs.contains($0.id) })
                 ?? videos.firstIndex(where: { $0.id != "scan" && !explicitDropVideoIDs.contains($0.id) })
                 ?? videos.firstIndex(where: { !explicitDropVideoIDs.contains($0.id) }) {
-                videos[idx].droppedCount += remaining
+                videos[idx].droppedCount = SafeNumber.add(videos[idx].droppedCount, remaining)
             }
         }
 
@@ -401,7 +467,8 @@ enum BundleLibrary {
         for dc in depthCandidates {
             let bin = url.appending(path: "\(dc.base).bin")
             let csv = url.appending(path: "\(dc.base).csv")
-            guard fm.fileExists(atPath: bin.path), fm.fileExists(atPath: csv.path) else { continue }
+            guard BundleFile.isDirectory(bin.deletingLastPathComponent()),
+                  BundleFile.isRegular(bin), BundleFile.isRegular(csv) else { continue }
             let entries = DepthBufferReader.readIndex(csvURL: csv)
             guard let first = entries.first else { continue }
             var cBin: URL?
@@ -409,7 +476,7 @@ enum BundleLibrary {
             if let cb = dc.conf {
                 let b = url.appending(path: "\(cb).bin")
                 let c = url.appending(path: "\(cb).csv")
-                if fm.fileExists(atPath: b.path), fm.fileExists(atPath: c.path) {
+                if BundleFile.isRegular(b), BundleFile.isRegular(c) {
                     cBin = b; cCSV = c
                 }
             }
@@ -461,7 +528,11 @@ enum BundleLibrary {
         let markers = readEventsCSV(at: url.appending(path: "events.csv"), originHost: firstHostTime)
         let slateEvents = readSlateEventsCSV(at: url.appending(path: "slate/events.csv"))
         let slate = SafeJSON.readDecodable(SlateMetadata.self, from: url.appending(path: "slate/slate.json"))
-        let acam = SafeJSON.readDecodable(ACamMetadata.self, from: url.appending(path: "metadata/acam.json"))
+        let acam = SafeJSON.readDecodable(ACamMetadata.self, from: url.appending(path: "metadata/acam.json")).map {
+            var camera = $0
+            camera.fps = SafeNumber.double(camera.fps, in: SafeNumber.fpsRange) ?? ACamMetadata().fps
+            return camera
+        }
         let sun = SafeJSON.readDecodable(SunPositionInfo.self, from: url.appending(path: "metadata/sun.json"))
         let flicker = SafeJSON.readDecodable(FlickerReading.self, from: url.appending(path: "metadata/flicker.json"))
         let clockSync = ClockSync.readReport(from: url.appending(path: "clock_sync.json"))
@@ -519,7 +590,11 @@ enum BundleLibrary {
             cameraMetadata[role] = kv
         }
 
-        let scriptSnapshot = SafeJSON.readDecodable(ScriptSnapshot.self, from: url.appending(path: ScriptSnapshot.relativePath))
+        let scriptSnapshot = SafeJSON.readDecodable(ScriptSnapshot.self, from: url.appending(path: ScriptSnapshot.relativePath)).map {
+            var snapshot = $0
+            snapshot.scriptTitle = displayText(snapshot.scriptTitle)
+            return snapshot
+        }
         return RecordingDetail(
             bundle: fresh,
             health: health,
@@ -727,9 +802,7 @@ enum BundleLibrary {
     }
 
     private static func scriptTakeNumber(_ value: Any?) -> Int? {
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-              let take = number as? Int, take > 0 else { return nil }
-        return take
+        integer(value, in: 1...999_999)
     }
 
     static func applyScriptLink(to info: inout [String: Any], snapshot: ScriptSnapshot) {
@@ -770,7 +843,8 @@ enum BundleLibrary {
 
             let fm = FileManager.default
             do {
-                let previous = fm.fileExists(atPath: snapshotURL.path) ? try Data(contentsOf: snapshotURL) : nil
+                guard BundleFile.isDirectory(snapshotURL.deletingLastPathComponent(), orMissing: true) else { return false }
+                let previous = fm.fileExists(atPath: snapshotURL.path) ? try SafeJSON.readData(from: snapshotURL) : nil
                 if let script {
                     let snapshot = ScriptSnapshot(script: script, takeNumber: max(1, takeNumber ?? 1))
                     applyScriptLink(to: &info, snapshot: snapshot)
@@ -798,12 +872,46 @@ enum BundleLibrary {
         }
     }
 
+    static func assignProject(_ bundle: RecordingBundle, projectID: String?, projectName: String?) async -> RecordingBundle? {
+        await ManifestEngine.withSerializedAccess(for: bundle.url) {
+            guard BundleFile.isDirectory(bundle.url) else { return nil }
+            let infoURL = bundle.url.appending(path: "info.json")
+            var info: [String: Any]
+            switch SafeJSON.readDictionaryResult(from: infoURL) {
+            case .value(let dict): info = dict
+            case .missing: info = ["format": "witness", "version": 2]
+            case .readError, .parseError: return nil
+            }
+
+            if let id = scriptText(projectID) {
+                info["project_id"] = id
+                info["project_name"] = scriptText(projectName)
+            } else {
+                info.removeValue(forKey: "project_id")
+                info.removeValue(forKey: "project_name")
+            }
+            guard SafeJSON.write(info, to: infoURL) else { return nil }
+            refreshManifestEntries(in: bundle.url, relPaths: ["info.json"])
+            return readBundleSync(at: bundle.url, isExternal: bundle.isExternal)
+        }
+    }
+
     /// Updates only the specified relative file entries inside an existing `manifest.sha256.json`
     /// so metadata edits (flag/notes/slate) don't invalidate or re-hash multi-GB `.mov` files.
     /// Aborts without rewriting on cancellation or transient hash I/O errors so existing files are never dropped.
     static func refreshManifestEntries(in bundleURL: URL, relPaths: [String]) {
+        func totalBytes(_ entries: [ManifestEngine.FileEntry]) -> Int64? {
+            var total: Int64 = 0
+            for entry in entries {
+                let (next, overflow) = total.addingReportingOverflow(entry.bytes)
+                guard entry.bytes >= 0, !overflow else { return nil }
+                total = next
+            }
+            return total
+        }
         let mURL = bundleURL.appending(path: ManifestEngine.filename)
-        guard var doc = SafeJSON.readDecodable(ManifestEngine.Document.self, from: mURL) else { return }
+        guard var doc = SafeJSON.readDecodable(ManifestEngine.Document.self, from: mURL),
+              doc.total_bytes >= 0, totalBytes(doc.files) != nil else { return }
         let fm = FileManager.default
         for rel in relPaths {
             let fURL = bundleURL.appending(path: rel)
@@ -826,9 +934,9 @@ enum BundleLibrary {
                 }
             }
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, let total = totalBytes(doc.files) else { return }
         doc.files.sort { $0.path < $1.path }
-        doc.total_bytes = doc.files.reduce(0) { $0 + $1.bytes }
+        doc.total_bytes = total
         try? SafeJSON.writeEncodable(doc, to: mURL)
     }
 
@@ -883,7 +991,7 @@ enum BundleLibrary {
         ) else {
             return false
         }
-        var actualBytes: Int64 = 0
+        var actualBytes = 0
         for case let f as URL in enumerator {
             if f.lastPathComponent == ".DS_Store" { continue }
             guard let vals = try? f.resourceValues(forKeys: keySet) else { return false }
@@ -893,7 +1001,8 @@ enum BundleLibrary {
                 guard let sz = vals.fileSize else { return false }
                 if sz > 44 { return false }
             }
-            actualBytes += Int64(vals.fileSize ?? 0)
+            guard let size = vals.fileSize, size >= 0 else { return false }
+            actualBytes = SafeNumber.add(actualBytes, size)
             if actualBytes >= emptyBundleMaxBytes { return false }
         }
         return !enumFailed
@@ -911,6 +1020,22 @@ enum BundleLibrary {
         }.value
     }
 
+    /// Include hidden files and package descendants: a copied link can point outside Documents.
+    private static func validateImportTree(_ root: URL) throws {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]
+        var failure: Error?
+        guard BundleFile.isDirectory(root),
+              let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys), options: [],
+                  errorHandler: { _, error in failure = error; return false }) else { throw CocoaError(.fileReadUnknown) }
+        for case let url as URL in entries {
+            let values = try url.resourceValues(forKeys: keys)
+            guard values.isSymbolicLink == false else { throw CocoaError(.fileReadNoPermission) }
+            if values.isDirectory == true { continue }
+            guard values.isRegularFile == true else { throw CocoaError(.fileReadUnknown) }
+        }
+        if let failure { throw failure }
+    }
+
     static func importExternalBundle(
         from sourceURL: URL,
         into root: URL,
@@ -920,7 +1045,7 @@ enum BundleLibrary {
             let accessed = sourceURL.startAccessingSecurityScopedResource()
             defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
             let fm = FileManager.default
-            guard sourceURL.pathExtension.lowercased() == "witness" else { return nil }
+            guard sourceURL.pathExtension.lowercased() == "witness", BundleFile.isDirectory(sourceURL) else { return nil }
 
             let srcParent = sourceURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
             let stdRoot = root.standardizedFileURL.resolvingSymlinksInPath()
@@ -968,9 +1093,10 @@ enum BundleLibrary {
             var movedFromInbox = false
 
             coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordError) { coordinatedURL in
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: coordinatedURL.path, isDirectory: &isDir), isDir.boolValue else {
-                    opError = CocoaError(.fileReadNoSuchFile, userInfo: [NSURLErrorKey: coordinatedURL])
+                do {
+                    try validateImportTree(coordinatedURL)
+                } catch {
+                    opError = error
                     return
                 }
                 if isFromInbox {
@@ -987,6 +1113,8 @@ enum BundleLibrary {
                 }
                 do {
                     try fm.copyItem(at: coordinatedURL, to: staging)
+                    // The provider may have changed the tree during the copy.
+                    try validateImportTree(staging)
                     try fm.moveItem(at: staging, to: dest)
                     imported = true
                 } catch {
@@ -1013,7 +1141,8 @@ enum BundleLibrary {
     static func repairLegacyRotationIfNeeded(bundleURL: URL) async -> Bool {
         let needsRepairCheck = await Task.detached(priority: .utility) { () -> Bool in
             let takeInfoURL = bundleURL.appending(path: "take").appending(path: "info.json")
-            guard let takeInfo = SafeJSON.readDictionary(from: takeInfoURL),
+            guard BundleFile.isDirectory(bundleURL), BundleFile.isDirectory(takeInfoURL.deletingLastPathComponent()),
+                  let takeInfo = SafeJSON.readDictionary(from: takeInfoURL),
                   takeInfo["rotation_from"] == nil,
                   takeInfo["cameras"] is [String: [String: Any]] else {
                 return false
@@ -1024,10 +1153,10 @@ enum BundleLibrary {
 
         return await ManifestEngine.withSerializedAccess(for: bundleURL) {
             guard !Task.isCancelled else { return false }
-            let fm = FileManager.default
             let takeDir = bundleURL.appending(path: "take")
             let takeInfoURL = takeDir.appending(path: "info.json")
-            guard var takeInfo = SafeJSON.readDictionary(from: takeInfoURL),
+            guard BundleFile.isDirectory(bundleURL), BundleFile.isDirectory(takeDir),
+                  var takeInfo = SafeJSON.readDictionary(from: takeInfoURL),
                   takeInfo["rotation_from"] == nil,
                   var cameras = takeInfo["cameras"] as? [String: [String: Any]] else { return false }
 
@@ -1036,11 +1165,11 @@ enum BundleLibrary {
             guard main == "phone front" || main == "phone back" || main == "other camera" else { return false }
 
             let existingRoles = ["face", "back", "room"].filter {
-                fm.fileExists(atPath: takeDir.appending(path: "\($0).mov").path)
+                BundleFile.isRegular(takeDir.appending(path: "\($0).mov"))
             }
             guard !existingRoles.isEmpty else { return false }
 
-            guard let fh = try? FileHandle(forReadingFrom: takeDir.appending(path: "frames.csv")) else { return false }
+            guard let fh = try? BundleFile.openRegular(takeDir.appending(path: "frames.csv")) else { return false }
             let head = try? fh.read(upToCount: 512)
             try? fh.close()
             guard let head,
@@ -1051,7 +1180,7 @@ enum BundleLibrary {
                     .split(separator: ",", omittingEmptySubsequences: false),
                   row.count > 2,
                   let began = Double(row[2]), began.isFinite,
-                  let attText = try? String(contentsOf: bundleURL.appending(path: "attitude.csv"), encoding: .utf8) else { return false }
+                  let attText = BundleFile.readUTF8(bundleURL.appending(path: "attitude.csv")) else { return false }
 
             let shift = (takeInfo["camera_clock_shift"] as? [NSNumber])?.first?.doubleValue ?? 0
             let t = began + shift
@@ -1215,7 +1344,7 @@ enum BundleLibrary {
         let issues = decodeIssues(info["health_issues"])
         if let raw = info["health"] as? String, let grade = HealthGrade(rawValue: raw) {
             let summary: String = {
-                if let s = info["health_summary"] as? String, !s.isEmpty { return HealthEvaluator.plainSummary(s) }
+                if let s = info["health_summary"] as? String, !s.isEmpty { return HealthEvaluator.plainSummary(displayText(s)) }
                 switch grade {
                 case .clean: return HealthEvaluator.cleanSummary
                 case .drops: return droppedTotal == 1 ? "1 dropped frame" : "\(max(1, droppedTotal)) dropped frames"
@@ -1244,7 +1373,12 @@ enum BundleLibrary {
     private static func decodeIssues(_ raw: Any?) -> [HealthIssue] {
         guard let arr = raw as? [[String: Any]],
               let data = try? JSONSerialization.data(withJSONObject: arr),
-              let decoded = try? JSONDecoder().decode([HealthIssue].self, from: data) else { return [] }
+              var decoded = try? JSONDecoder().decode([HealthIssue].self, from: data) else { return [] }
+        for i in decoded.indices {
+            decoded[i].atSeconds = decoded[i].atSeconds.flatMap { SafeNumber.double($0, in: SafeNumber.secondsRange) }
+            decoded[i].title = displayText(decoded[i].title)
+            decoded[i].detail = displayText(decoded[i].detail)
+        }
         return decoded
     }
 
@@ -1266,10 +1400,10 @@ enum BundleLibrary {
             return explicit
         }
         if hasVideo, let cam = primaryCam,
-           let w = (cam["width"] as? NSNumber)?.intValue,
-           let h = (cam["height"] as? NSNumber)?.intValue, w > 0, h > 0 {
-            let fps = (cam["fps"] as? NSNumber)?.doubleValue
-                ?? (takeInfo?["fps"] as? NSNumber)?.doubleValue
+           let w = integer(cam["width"], in: SafeNumber.pixelRange),
+           let h = integer(cam["height"], in: SafeNumber.pixelRange) {
+            let fps = number(cam["fps"], in: SafeNumber.fpsRange)
+                ?? number(takeInfo?["fps"], in: SafeNumber.fpsRange)
                 ?? 30
             return "\(Setup.Camera.size(w, h)) \(Setup.Camera.formatFPS(fps)) · \(colorLabel(primaryColor))"
         }
@@ -1301,12 +1435,11 @@ enum BundleLibrary {
         }
 
         var tracks: [AudioTrackRef] = []
-        if let items = try? fm.contentsOfDirectory(at: audioDir, includingPropertiesForKeys: [.fileSizeKey]) {
+        if BundleFile.isDirectory(audioDir), let items = try? fm.contentsOfDirectory(at: audioDir, includingPropertiesForKeys: nil) {
             for u in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                 let ext = u.pathExtension.lowercased()
                 guard ext == "wav" || ext == "caf" else { continue }
-                let sz = (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                guard sz > 44 else { continue }
+                guard BundleFile.isRegular(u, minBytes: 45) else { continue }
                 let fn = u.lastPathComponent
                 let stem = u.deletingPathExtension().lastPathComponent
                 let (role, label): (String, String) = {
@@ -1340,11 +1473,11 @@ enum BundleLibrary {
                     channels: ch,
                     sampleRate: sr,
                     bitDepth: bits,
-                    durationSeconds: dur,
+                    durationSeconds: SafeNumber.double(dur, in: SafeNumber.secondsRange) ?? 0,
                     peakDBFS: (m?["peak_dbfs"] as? NSNumber)?.floatValue,
                     rmsDBFS: (m?["rms_dbfs"] as? NSNumber)?.floatValue,
                     lufsI: (m?["lufs_i"] as? NSNumber)?.floatValue,
-                    clippedSamples: (m?["clipped_samples"] as? NSNumber)?.intValue ?? 0
+                    clippedSamples: integer(m?["clipped_samples"]) ?? 0
                 ))
             }
         }
@@ -1352,8 +1485,8 @@ enum BundleLibrary {
         // Fallback for v1 bundles (or when WAV stems were disabled): expose embedded `.mov` audio.
         let hasMainStem = tracks.contains { ["front", "back", "stereo", "external", "foa"].contains($0.role) }
         if !hasMainStem {
-            let soundURL = (takeInfo["sound_in"] as? String).map { bundleURL.appending(path: $0) } ?? primaryVideo
-            if let soundURL, fm.fileExists(atPath: soundURL.path) {
+            let soundURL = videoURL(takeInfo["sound_in"] as? String, in: bundleURL, minBytes: 0) ?? primaryVideo
+            if let soundURL, BundleFile.isDirectory(soundURL.deletingLastPathComponent()), BundleFile.isRegular(soundURL) {
                 let asset = AVURLAsset(url: soundURL)
                 if let aTracks = try? await asset.loadTracks(withMediaType: .audio), !aTracks.isEmpty {
                     let dur = (try? await asset.load(.duration).seconds) ?? 0
@@ -1366,7 +1499,7 @@ enum BundleLibrary {
                         }
                         return []
                     }()
-                    let safeDur = dur.isFinite ? max(0, dur) : 0
+                    let safeDur = SafeNumber.double(dur, in: SafeNumber.secondsRange) ?? 0
                     var embedded: [AudioTrackRef] = []
                     embedded.reserveCapacity(aTracks.count)
                     for (idx, aTrack) in aTracks.enumerated() {
@@ -1443,7 +1576,16 @@ enum BundleLibrary {
             if let arr = src as? [[String: Any]],
                let data = try? JSONSerialization.data(withJSONObject: arr),
                let decoded = try? JSONDecoder().decode([StreamDropStats].self, from: data) {
-                out.append(contentsOf: decoded)
+                for var st in decoded {
+                    st.nominalFPS = SafeNumber.double(st.nominalFPS, in: SafeNumber.fpsRange) ?? 0
+                    st.writtenFrames = SafeNumber.int(st.writtenFrames, in: SafeNumber.countRange) ?? 0
+                    st.expectedSlots = SafeNumber.int(st.expectedSlots, in: SafeNumber.countRange) ?? 0
+                    st.droppedFrames = SafeNumber.int(st.droppedFrames, in: SafeNumber.countRange) ?? 0
+                    st.boundaryIgnored = SafeNumber.int(st.boundaryIgnored, in: SafeNumber.countRange) ?? 0
+                    st.thermalShed = SafeNumber.int(st.thermalShed, in: SafeNumber.countRange) ?? 0
+                    st.reasons = st.reasons.filter { SafeNumber.countRange.contains($0.value) }
+                    out.append(st)
+                }
             }
         }
         if !out.isEmpty { return out }
@@ -1453,13 +1595,13 @@ enum BundleLibrary {
             let sourceDrops = (v.id == "scan") ? scanDrops : takeDrops
             let streamDrops = sourceDrops.filter { $0.stream == v.id && $0.kind != .ignoredBoundary }
             var reasons: [String: Int] = [:]
-            for d in streamDrops { reasons[d.reason, default: 0] += d.gapFrames }
-            let dc = max(v.droppedCount, streamDrops.reduce(0) { $0 + $1.gapFrames })
+            for d in streamDrops { reasons[d.reason] = SafeNumber.add(reasons[d.reason] ?? 0, d.gapFrames) }
+            let dc = max(v.droppedCount, SafeNumber.sum(streamDrops.lazy.map(\.gapFrames)))
             out.append(StreamDropStats(
                 stream: v.id, nominalFPS: v.fps,
-                writtenFrames: v.frameCount, expectedSlots: v.frameCount + dc,
+                writtenFrames: v.frameCount, expectedSlots: SafeNumber.add(v.frameCount, dc),
                 droppedFrames: dc, boundaryIgnored: 0,
-                thermalShed: streamDrops.filter { $0.kind == .thermalShed }.reduce(0) { $0 + $1.gapFrames },
+                thermalShed: SafeNumber.sum(streamDrops.lazy.filter { $0.kind == .thermalShed }.map(\.gapFrames)),
                 minDtMs: 0, medianDtMs: v.fps > 0 ? 1000.0 / v.fps : 0, maxDtMs: 0,
                 firstTHost: 0, lastTHost: 0, reasons: reasons
             ))
@@ -1471,20 +1613,20 @@ enum BundleLibrary {
             let streamDrops = sourceDrops.filter {
                 ($0.stream == key || (isScan && $0.stream == "room_depth")) && $0.kind != .ignoredBoundary
             }
-            let dc = streamDrops.reduce(0) { $0 + $1.gapFrames }
+            let dc = SafeNumber.sum(streamDrops.lazy.map(\.gapFrames))
             var reasons: [String: Int] = [:]
-            for d in streamDrops { reasons[d.reason, default: 0] += d.gapFrames }
+            for d in streamDrops { reasons[d.reason] = SafeNumber.add(reasons[d.reason] ?? 0, d.gapFrames) }
             out.append(StreamDropStats(
                 stream: key, nominalFPS: 30,
-                writtenFrames: ds.frameCount, expectedSlots: ds.frameCount + dc,
+                writtenFrames: ds.frameCount, expectedSlots: SafeNumber.add(ds.frameCount, dc),
                 droppedFrames: dc, boundaryIgnored: 0, thermalShed: 0,
                 minDtMs: 0, medianDtMs: 33.3, maxDtMs: 0,
                 firstTHost: 0, lastTHost: 0, reasons: reasons
             ))
         }
-        let accountedDrops = out.reduce(0) { $0 + $1.droppedFrames }
+        let accountedDrops = SafeNumber.sum(out.map(\.droppedFrames))
         if legacyDroppedTotal > accountedDrops {
-            let rem = legacyDroppedTotal - accountedDrops
+            let rem = SafeNumber.subtract(legacyDroppedTotal, accountedDrops)
             out.append(StreamDropStats(
                 stream: "take", nominalFPS: 30,
                 writtenFrames: 0, expectedSlots: rem,
@@ -1501,7 +1643,7 @@ enum BundleLibrary {
         if let fromStats { return fromStats }
         let fromCams = cameras.values.compactMap { ($0["first_pts_host"] as? NSNumber)?.doubleValue }.filter { $0 > 0 }.min()
         if let fromCams { return fromCams }
-        if let fh = try? FileHandle(forReadingFrom: bundleURL.appending(path: "take/frames.csv")) {
+        if let fh = try? BundleFile.openRegular(bundleURL.appending(path: "take/frames.csv")) {
             let d = try? fh.read(upToCount: 512)
             try? fh.close()
             if let d, let row = String(decoding: d, as: UTF8.self).split(whereSeparator: \.isNewline).dropFirst().first?.split(separator: ",", omittingEmptySubsequences: false),
@@ -1513,19 +1655,19 @@ enum BundleLibrary {
     }
 
     private static func readEventsCSV(at url: URL, originHost: Double) -> [VFXMarker] {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        guard let text = BundleFile.readUTF8(url) else { return [] }
         var out: [VFXMarker] = []
         for line in text.split(whereSeparator: \.isNewline).dropFirst() {
             let c = line.split(separator: ",", omittingEmptySubsequences: false)
             guard c.count >= 3, let t = Double(c[0]), t.isFinite else { continue }
-            let rel = originHost > 0 ? max(0, t - originHost) : 0
+            let rel = originHost > 0 ? (SafeNumber.double(t - originHost, in: SafeNumber.secondsRange) ?? 0) : 0
             out.append(VFXMarker(tHost: t, relativeSeconds: rel, kind: String(c[1]), label: String(c[2])))
         }
         return out
     }
 
     private static func readSlateEventsCSV(at url: URL) -> [SlateEvent] {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        guard let text = BundleFile.readUTF8(url) else { return [] }
         var out: [SlateEvent] = []
         for line in text.split(whereSeparator: \.isNewline).dropFirst() {
             let c = line.split(separator: ",", omittingEmptySubsequences: false)
@@ -1648,7 +1790,8 @@ extension BundleLibrary {
             let root = bundle.url
             var out = ExportAvailability()
 
-            out.totalBytes = ((try? ManifestEngine.eligibleFiles(in: root)) ?? []).reduce(0) { $0 + ($1.size ?? 0) }
+            let files = (try? ManifestEngine.eligibleFiles(in: root)) ?? []
+            out.totalBytes = Int64(SafeNumber.sum(files.lazy.map { Int(clamping: $0.size ?? 0) }))
             if out.totalBytes == 0 { out.totalBytes = bundle.sizeBytes }
 
             let video = bundle.primaryVideoURL.flatMap { has($0, minBytes: 256) ? $0 : nil }
@@ -1835,6 +1978,13 @@ extension BundleLibrary {
         "take/room_depth_camera.json": "Room depth lens",
         "take/room_depth_confidence.bin": "Room depth confidence",
         "take/room_depth_confidence.csv": "Room depth confidence times",
+        "take/room_disparity.bin": "Rear disparity (relative)",
+        "take/room_disparity.csv": "Rear disparity times",
+        "take/room_disparity_camera.json": "Rear disparity lens",
+        "take/feature_points.ply": "Feature points",
+        "take/planes.json": "Planes",
+        "scan/feature_points.ply": "Feature points",
+        "scan/planes.json": "Planes",
         "scan/room_depth.bin": "Scan depth",
         "scan/room_depth.csv": "Scan depth times",
         "scan/room_depth_camera.json": "Scan depth lens",

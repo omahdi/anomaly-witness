@@ -84,16 +84,13 @@ protocol WitnessBackend: AnyObject {
     func captureCleanPlate()
     func captureReferenceChart(label: String)
 
-    // Audio / Room Tone / Wild Track / IR
+    // Audio / Wild Track / IR
     func refreshAudioRoute()
     func setAudioDataSource(_ name: String)
     func setAudioPolarPattern(_ polar: Setup.Sound.Polar)
     func setInputGain(_ gain: Float)
     func resetClipHold()
     func showSystemMicModePicker()
-    func startRoomTone(seconds: Int, attachTo: RecordingBundle?)
-    func extendRoomTone(by seconds: Int)
-    func stopRoomTone(discard: Bool)
     func startWildTrack(tag: String, note: String, attachTo: RecordingBundle?)
     func stopWildTrack()
     func startIRCapture(method: IRSnapshot.Method, attachTo: RecordingBundle?)
@@ -109,6 +106,9 @@ protocol WitnessBackend: AnyObject {
     func removeLastSurveyPoint()
     func clearSurveyPoints()
     func saveSurvey(attachTo: RecordingBundle?)
+    /// Previz: the back camera with tracking on, so markers placed in the room stay pinned and takes carry them.
+    /// `store.survey` drives the overlay and the survey point methods above place and remove markers.
+    func setPreviz(_ on: Bool)
     func setFlickerAnalysisActive(_ active: Bool)
     func applyFlickerShutter(denominator: Int, mainsHz: Int?)
     func runLensCalibration() async
@@ -143,6 +143,16 @@ protocol WitnessBackend: AnyObject {
     @discardableResult func assignRecording(_ bundle: RecordingBundle, to script: ScriptProject?) async -> RecordingBundle?
     /// Packages multiple script takes into a temporary shareable ZIP archive (for Export Best / Export All).
     func exportScriptTakes(_ bundles: [RecordingBundle], scriptTitle: String, label: String) async throws -> URL
+
+    // Recording projects
+    func refreshProjects() async
+    func setActiveProject(id: String?)
+    @discardableResult func createProject(name: String?) async -> Project?
+    func renameProject(id: String, to name: String) async
+    func deleteProject(id: String, deleteRecordings: Bool) async
+    @discardableResult func moveRecording(_ bundle: RecordingBundle, toProject id: String?) async -> RecordingBundle?
+    func setChecklistRow(_ kind: ProjectChecklistKind, skipped: Bool, inProject id: String) async
+    func exportProject(id: String) async throws -> URL
 
     // LUT library
     func refreshLUTs()
@@ -187,6 +197,29 @@ protocol WitnessBackend: AnyObject {
 
 enum OptionalPermission: String, Sendable {
     case location, motion, speech, photos, externalStorage
+}
+
+/// The depth streams requested by a camera rig or missing from the opened session.
+struct CaptureDepth: Equatable, Sendable {
+    var room = false
+    var face = false
+
+    func missing(hasRoomDepth: Bool, hasFaceDepth: Bool) -> Self {
+        Self(room: room && !hasRoomDepth, face: face && !hasFaceDepth)
+    }
+
+    var streamKeys: [String] {
+        [room ? "room_depth" : nil, face ? "face_depth" : nil].compactMap { $0 }
+    }
+
+    var toast: String? {
+        switch (room, face) {
+        case (true, true): "LiDAR and face depth off for this camera setup"
+        case (true, false): "LiDAR off for this camera setup"
+        case (false, true): "Face depth off for this camera setup"
+        case (false, false): nil
+        }
+    }
 }
 
 /// Observable state shared by the capture engine and the UI.
@@ -248,14 +281,45 @@ final class WitnessStore {
     }
 
     // Active mode & session
-    var mode: CaptureMode = .take
+    var mode: CaptureMode = .take {
+        didSet {
+            guard appendTarget != nil, !Self.keepsAppendTarget(from: oldValue, to: mode) else { return }
+            if oldValue == .hdri && !doItAll.active { backend?.resetHDRISession() } // Guided Set resets on entry.
+            appendTarget = nil
+        }
+    }
+
+    nonisolated static func keepsAppendTarget(from: CaptureMode, to: CaptureMode) -> Bool {
+        from == to || ((from == .take || from == .dual) && (to == .take || to == .dual))
+    }
+
     var scanSubmode: ScanSubmode = .lidar
     var hdriSubmode: HDRISubmode = .probe
-    var audioSubmode: AudioSubmode = .roomTone
+    var audioSubmode: AudioSubmode = .wild
     var isFront: Bool = false
     var sessionOwner: SessionOwner = .none
     var isSessionReady: Bool = false
-    var sessionError: String?
+    /// What is wrong with the camera, or nil. Expected pauses (a sheet, the background) are never problems.
+    var sessionProblem: SessionProblem?
+    /// The plain text of `sessionProblem`. Setting a string stores it as a problem with no kind of its own.
+    var sessionError: String? {
+        get { sessionProblem?.text }
+        set {
+            guard let newValue else {
+                sessionProblem = nil
+                return
+            }
+            if sessionProblem?.text != newValue {
+                sessionProblem = SessionProblem(.other, detail: newValue)
+            }
+        }
+    }
+    /// What the running camera lacks compared with the chosen setup, or nil when it runs as chosen.
+    var lighterSetup: LighterSetup?
+    /// An object scan is opening its camera.
+    var isObjectScanStarting: Bool = false
+    /// A tracked (ARKit) preview is on screen and has not drawn its first frame yet.
+    var isTrackedPreviewStarting: Bool = false
     var phase: CapturePhase = .idle
     var elapsedSeconds: Double = 0
     var activeBundleName: String?
@@ -265,8 +329,24 @@ final class WitnessStore {
     var cameraControlFullscreen: Bool = false
 
     // Live readings & telemetry (updated ~2–10 Hz by the capture engine)
-    var reading = CameraReading()
-    var telemetry = TelemetrySnapshot()
+    var reading = CameraReading() {
+        didSet {
+            let locks = reading.locks
+            if locks != readingLocks { readingLocks = locks }
+            guard !hasReading else { return }
+            // The locks can be set before the camera reports.
+            var untouched = CameraReading()
+            untouched.aeLocked = reading.aeLocked
+            untouched.awbLocked = reading.awbLocked
+            untouched.afLocked = reading.afLocked
+            if reading != untouched { hasReading = true }
+        }
+    }
+    /// Turns true at the first real reading of a launch and stays true, so a restart keeps the last values.
+    private(set) var hasReading = false
+    /// The lock flags of `reading`, for views that must not be rebuilt by every reading.
+    private(set) var readingLocks = CameraReading.Locks()
+    let telemetry = LiveTelemetry()
     var audioRoute = AudioRouteInfo()
     var audioSummary = AudioMeterSnapshot()
     var sun: SunPositionInfo?
@@ -274,7 +354,9 @@ final class WitnessStore {
     var postTakeBanner: PostTakeBanner?
     var focusPoint: CGPoint?
     var focusLocked: Bool = false
+    var whiteBalanceLocked: Bool = false
     var hasSecondaryFeed: Bool = false
+    private(set) var lastDepthStepDown = CaptureDepth()
     var activePreviewAspect: CGFloat = 16.0 / 9.0
     var statusToast: String?
 
@@ -283,13 +365,15 @@ final class WitnessStore {
     var objectCapture = ObjectCaptureSnapshot()
     var roomPlan = RoomPlanSnapshot()
     var hdriProgress = HDRIProgress()
-    var roomTone = RoomToneSnapshot()
     var irSnapshot = IRSnapshot()
     var isRecordingWildTrack: Bool = false
     var wildTrackElapsed: Double = 0
     var wildTrackTag: String = "Dialogue"
     var recentWildTracks: [WildTrackInfo] = []
     var survey = SurveySnapshot()
+    /// Previz is on: the viewfinder is the tracked back camera and `survey` holds its markers.
+    var previzActive = false
+    var previzStarting = false
     var flicker = FlickerReading()
     var calibrations: [LensCalibrationSummary] = []
     var isCalibrating: Bool = false
@@ -313,12 +397,25 @@ final class WitnessStore {
     // Native framework preview hosts (populated by the capture engine on real hardware when active)
     var objectCaptureSession: ObjectCaptureSession?
     var roomCaptureView: RoomCaptureView?
+    /// True while Room prepares its view and starts the capture session.
+    var isRoomScanStarting = false
     var arPreviewView: UIView?
 
     // Library, storage, export, offload, recovery
     var recordings: [RecordingBundle] = []
+    var projects: [Project] = []
+    var projectSummaries: [ProjectSummary] = []
+    /// Nil means the next new recording starts a project.
+    var activeProjectID: String?
+    var didRestoreProject = false
+    var activeProject: ProjectSummary? {
+        guard let activeProjectID else { return nil }
+        return projectSummaries.first { $0.id == activeProjectID }
+    }
     var isLoadingLibrary: Bool = false
     var latestThumbnail: UIImage?
+    /// The first library scan and any thumbnail lookup have finished, even if there was no picture.
+    var didLoadLibrary = false
     var autoSaveProgress: Double? // observable (fixes v1 Saver bug!)
     var exportProgress: ExportProgress?
     var storageTargets: [StorageTarget] = []
@@ -328,6 +425,10 @@ final class WitnessStore {
 
     // Launch options
     var launch = LaunchOptions.current()
+    #if DEBUG || targetEnvironment(simulator)
+    /// Stages a launch where the camera screen knows nothing yet: for good when infinite, else for that many seconds.
+    var debugLaunchHold: Double?
+    #endif
 
     var setup: Setup {
         get { ways.setup }
@@ -340,7 +441,9 @@ final class WitnessStore {
     }
 
     var activeCamera: Setup.Camera {
-        setup[keyPath: setup.lead(front: isFront)]
+        // Slate sync, timecode and matched exposure all need the actual lens and frame rate.
+        if previzActive { return PrevizState.trackedSetup(setup, gear: gear).back }
+        return setup[keyPath: setup.lead(front: isFront)]
     }
 
     var currentClash: Gear.Clash? {
@@ -381,6 +484,26 @@ final class WitnessStore {
 
     func showToast(_ message: String) {
         statusToast = message
+    }
+
+    // Keep the last camera result across pauses and mode changes so returning doesn't repeat the toast.
+    var hasActiveDepthStepDown: Bool {
+        guard case .avCapture = sessionOwner else { return false }
+        return lastDepthStepDown.room || lastDepthStepDown.face
+    }
+
+    func updateDepthStepDown(_ dropped: CaptureDepth) {
+        guard dropped != lastDepthStepDown else { return }
+        dismissDepthToast()
+        lastDepthStepDown = dropped
+        if case .countdown = phase { return }
+        if !phase.isActivelyRecording, !phase.isWaiting, let message = dropped.toast {
+            showToast(message)
+        }
+    }
+
+    func dismissDepthToast() {
+        if let message = lastDepthStepDown.toast, statusToast == message { statusToast = nil }
     }
 
     func hostTimeNow() -> Double {

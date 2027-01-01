@@ -1,279 +1,288 @@
 import SwiftUI
 
-/// First launch: what Witness is, how it will be used, then camera and microphone.
-/// RootView applies the chosen setup once this finishes.
+/// How far Welcome has got with leaving. RootView keeps it in place until this is `none` again.
+enum WelcomeExit {
+    case none
+    /// Asking for access, then closing the shutter.
+    case asking
+    /// The shutter is shut, or opening on what is underneath.
+    case opening
+}
+
+/// First launch, in three beats: what Witness is, what this iPhone records, then camera and microphone.
+/// One Metal scene runs behind all three. Text and the Continue button sit on the black it leaves free.
 struct WelcomeView: View {
     let store: WitnessStore
     var router: WitnessRouter? = nil
     var initialStep: OnboardingStep = .welcome
+    @Binding var exit: WelcomeExit
+    /// Called once, when the camera can start. The shutter opens after it.
     let onFinish: () -> Void
 
-    @State private var path: [OnboardingStep]
+    @State private var step: OnboardingStep
+    @State private var lit: Set<RecordedLayer.ID> = []
+    @State private var textFrames: [OnboardingStep: CGRect] = [:]
     @State private var isRequesting = false
+    @State private var isLeaving = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.scenePhase) private var scenePhase
+    @AccessibilityFocusState private var focusedTitle: OnboardingStep?
+
+    private static let space = "onboarding"
 
     init(
         store: WitnessStore,
         router: WitnessRouter? = nil,
         initialStep: OnboardingStep = .welcome,
+        exit: Binding<WelcomeExit>,
         onFinish: @escaping () -> Void
     ) {
         self.store = store
         self.router = router
         self.initialStep = initialStep
+        _exit = exit
         self.onFinish = onFinish
-        _path = State(initialValue: Self.path(to: initialStep))
-    }
-
-    private static func path(to step: OnboardingStep) -> [OnboardingStep] {
-        switch step {
-        case .welcome: []
-        case .mode: [.mode]
-        case .permissions: [.mode, .permissions]
-        }
+        _step = State(initialValue: initialStep)
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
-            welcomeStep
-                .containerBackground(Color.black, for: .navigation)
-                .toolbarVisibility(.hidden, for: .navigationBar)
-                .navigationDestination(for: OnboardingStep.self) { step in
-                    destination(step)
-                        .containerBackground(Color.black, for: .navigation)
-                        .navigationBarTitleDisplayMode(.inline)
-                }
+        GeometryReader { geo in
+            let isWide = geo.size.width > geo.size.height
+            ZStack {
+                OnboardingSceneView(
+                    state: sceneState(in: geo, isWide: isWide),
+                    isCameraLive: { isCameraLive },
+                    onShutterClosed: shutterClosed,
+                    onShutterOpened: shutterOpened
+                )
+                .ignoresSafeArea()
+
+                panel(maxHeight: isWide ? geo.size.height : geo.size.height * 0.72)
+                    .frame(maxWidth: isWide ? 400 : 480)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isWide ? .trailing : .bottom)
+                    .opacity(isLeaving ? 0 : 1)
+                    .animation(WT.motion(WT.quick, reduce: reduceMotion), value: isLeaving)
+            }
+            .overlay(alignment: .topLeading) { backButton }
         }
+        .coordinateSpace(.named(Self.space))
+        #if DEBUG || targetEnvironment(simulator)
+        .modifier(PreviewSize(flags: debugFlags))
+        #endif
         .preferredColorScheme(.dark)
         .tint(WT.ink)
+        // The viewfinder underneath takes over as soon as it is there.
+        .allowsHitTesting(exit != .opening)
+        .accessibilityHidden(exit == .opening)
         .onAppear { store.backend?.refreshPermissions() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { store.backend?.refreshPermissions() }
         }
-        .onChange(of: initialStep) { _, step in
-            path = Self.path(to: step)
-        }
+        .onChange(of: initialStep) { _, next in go(to: next) }
+        .task(id: Reveal(step: step, knowsHardware: store.didDiscoverGear)) { await lightLayers() }
+        #if DEBUG || targetEnvironment(simulator)
+        .task { await runTour() }
+        #endif
     }
 
-    @ViewBuilder
-    private func destination(_ step: OnboardingStep) -> some View {
-        switch step {
-        case .welcome: welcomeStep
-        case .mode: modeStep
-        case .permissions: permissionsStep
+    // MARK: - Scene
+
+    private func sceneState(in geo: GeometryProxy, isWide: Bool) -> OnboardingSceneState {
+        var state = OnboardingSceneState()
+        state.step = step
+        state.hasLiDAR = gear?.laser
+        state.layers = layers.filter { lit.contains($0.id) }.reduce(into: []) { $0.formUnion($1.scene) }
+        state.isReleasingShutter = isLeaving && !reduceMotion
+        #if DEBUG || targetEnvironment(simulator)
+        if debugFlags.contains("look") { state.debugLook = SIMD2(0.42, 0.16) }
+        #endif
+        guard let text = textFrames[step] else { return state }
+
+        // The scene runs under the safe areas and the text does not, so measure from the scene's corner.
+        let insets = geo.safeAreaInsets
+        let left = text.minX + insets.leading, above = text.minY + insets.top
+        if isWide {
+            state.textIsBeside = true
+            state.textEdge = left - 12
+            state.stage = CGRect(x: 0, y: 0, width: max(left - 24, 1), height: geo.size.height + insets.top + insets.bottom)
+        } else {
+            let top = step == .welcome ? 0 : insets.top
+            state.textEdge = above - 4
+            state.stage = CGRect(x: 0, y: top, width: geo.size.width + insets.leading + insets.trailing, height: max(above - 20 - top, 1))
         }
+        return state
     }
 
-    // MARK: - Welcome
+    // MARK: - Text
 
-    private var welcomeStep: some View {
-        GeometryReader { geo in
-            if geo.size.width > geo.size.height {
-                HStack(spacing: 24) {
-                    scene
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    welcomeText
-                        .frame(maxWidth: 400)
+    private func panel(maxHeight: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .bottomLeading) {
+                switch step {
+                case .welcome: fitted(.welcome) { welcomeText }
+                case .records: fitted(.records) { recordsText }
+                case .permissions: fitted(.permissions) { permissionsText }
                 }
-                .padding(.horizontal, 24)
-                .frame(width: geo.size.width, height: geo.size.height)
-            } else {
-                VStack(spacing: 0) {
-                    scene
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 120, maxHeight: .infinity)
-                    welcomeText
-                        .layoutPriority(1)
-                }
-                .frame(width: geo.size.width, height: geo.size.height)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+
+            continueButton
+                .padding(.top, 28)
         }
+        .frame(maxHeight: maxHeight)
+        .padding(.horizontal, 24)
+        .padding(.bottom, 12)
     }
 
-    private var scene: some View {
-        OnboardingSceneView(step: 0)
-            .mask {
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.10),
-                        .init(color: .black, location: 0.80),
-                        .init(color: .clear, location: 1),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
-            .accessibilityHidden(true)
+    /// Scrolls only when large text needs it. Leaves at once; what replaces it enters in its own time.
+    private func fitted<Content: View>(_ step: OnboardingStep, @ViewBuilder content: () -> Content) -> some View {
+        let content = content()
+        return ViewThatFits(in: .vertical) {
+            content
+            ScrollView { content }
+                .scrollIndicatorsFlash(onAppear: true)
+                .scrollEdgeEffectStyle(.soft, for: .all)
+        }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.space)) } action: { textFrames[step] = $0 }
+        .transition(.asymmetric(insertion: .identity, removal: .opacity.animation(.easeOut(duration: 0.14))))
     }
 
     private var welcomeText: some View {
-        ViewThatFits(in: .vertical) {
-            welcomeTextContent
-            ScrollView { welcomeTextContent }
-                .scrollBounceBehavior(.basedOnSize)
-        }
-    }
-
-    private var welcomeTextContent: some View {
-        VStack(spacing: 0) {
-            WitnessMark(size: 64)
-                .padding(.bottom, 20)
-
-            Text("Welcome to Witness")
-                .font(.largeTitle.bold())
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
-                .padding(.bottom, 8)
-
-            Text("A camera and 3D scanner for VFX.")
+        VStack(alignment: .leading, spacing: 6) {
+            WelcomeName()
+                .accessibilityFocused($focusedTitle, equals: .welcome)
+                .entrance(0)
+            Text("A camera that also records the space.")
                 .font(.body)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+                .foregroundStyle(WT.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.bottom, 36)
-
-            continueButton { go(to: .mode) }
+                .entrance(1)
         }
-        .frame(maxWidth: 480)
-        .padding(.horizontal, 24)
-        .padding(.bottom, 12)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .allowsHitTesting(false)
     }
 
-    // MARK: - How it will be used
-
-    /// Every setup until the hardware is known, so a card never appears late.
-    private var modeChoices: [AppSetupMode] {
-        let canScan = store.isSimulated || !store.didDiscoverGear || !store.scanChoices.isEmpty
-        return AppSetupMode.allCases.filter { $0 != .scan || canScan }
-    }
-
-    private var modeStep: some View {
-        page(
-            title: "How will you use Witness?",
-            subtitle: "You can change this anytime in Settings."
-        ) {
-            VStack(spacing: 12) {
-                ForEach(modeChoices) { mode in
-                    SetupModeCard(mode: mode, isSelected: store.setupMode == mode) {
-                        guard store.setupMode != mode else { return }
-                        WT.hapticLight()
-                        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
-                            store.setupMode = mode
-                        }
-                    }
-                }
+    private var recordsText: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            title("Your iPhone records", .records)
+                .padding(.bottom, 14)
+                .entrance(0)
+            ForEach(layers) { layer in
+                RecordedLayerRow(layer: layer, isLit: lit.contains(layer.id))
+                    .transition(.opacity)
             }
-        } action: {
-            if !modeChoices.contains(store.setupMode) { store.setupMode = .solo }
-            go(to: .permissions)
+        }
+        .animation(WT.motion(WT.slow, reduce: reduceMotion), value: layers)
+    }
+
+    private var permissionsText: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            title("Camera and microphone", .permissions)
+                .padding(.bottom, 14)
+                .entrance(0)
+            PermissionRow(
+                symbol: "camera.aperture",
+                title: "Camera",
+                reason: gear?.laser == true ? "Films your shot and scans the space." : "Films your shot.",
+                need: "Required",
+                state: permissionState(\.camera),
+                settingsID: "onboarding.settings_camera"
+            )
+            .entrance(1)
+            PermissionRow(
+                symbol: "waveform",
+                title: "Microphone",
+                reason: "Records sound in sync with the picture.",
+                need: "Recommended",
+                state: permissionState(\.microphone),
+                settingsID: "onboarding.settings_microphone"
+            )
+            .entrance(2)
         }
     }
 
-    // MARK: - Camera and microphone
-
-    private var permissionsStep: some View {
-        page(
-            title: "Camera and microphone",
-            subtitle: "Witness needs access to film and record sound."
-        ) {
-            VStack(spacing: 0) {
-                PermissionRow(
-                    symbol: "video",
-                    title: "Camera",
-                    state: store.permissions.camera,
-                    pendingLabel: "Required",
-                    settingsID: "onboarding.settings_camera"
-                )
-                Divider()
-                    .padding(.leading, 56)
-                PermissionRow(
-                    symbol: "mic",
-                    title: "Microphone",
-                    state: store.permissions.microphone,
-                    pendingLabel: "Recommended",
-                    settingsID: "onboarding.settings_microphone"
-                )
-            }
-            .background(Color.white.opacity(0.08), in: .rect(cornerRadius: 20))
-        } action: {
-            requestAndFinish()
-        }
+    private func permissionState(_ which: KeyPath<PermissionsSnapshot, PermissionState>) -> PermissionState {
+        #if DEBUG || targetEnvironment(simulator)
+        if debugFlags.contains("denied"), which == \.microphone { return .denied }
+        #endif
+        return store.permissions[keyPath: which]
     }
 
-    // MARK: - Shared page
-
-    private func page<Content: View>(
-        title: String,
-        subtitle: String,
-        @ViewBuilder content: () -> Content,
-        action: @escaping () -> Void
-    ) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(title)
-                    .font(.largeTitle.bold())
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-                    .padding(.bottom, 8)
-
-                Text(subtitle)
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.bottom, 28)
-
-                content()
-            }
-            .frame(maxWidth: 480, alignment: .leading)
-            .padding(.horizontal, 24)
-            .padding(.top, 8)
-            .padding(.bottom, 24)
-            .frame(maxWidth: .infinity)
-        }
-        .scrollBounceBehavior(.basedOnSize)
-        .scrollEdgeEffectStyle(.soft, for: .bottom)
-        .safeAreaBar(edge: .bottom, spacing: 0) {
-            continueButton(action: action)
-                .frame(maxWidth: 480)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity)
-        }
+    private func title(_ text: String, _ step: OnboardingStep) -> some View {
+        Text(text)
+            .font(.title.bold())
+            .foregroundStyle(WT.ink)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityFocused($focusedTitle, equals: step)
     }
 
-    private func continueButton(action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    // MARK: - Buttons
+
+    private var continueButton: some View {
+        Button(action: advance) {
             Text("Continue")
                 .frame(maxWidth: .infinity)
                 .opacity(isRequesting ? 0 : 1)
                 .overlay {
-                    if isRequesting { ProgressView() }
+                    if isRequesting { ProgressView().tint(.black) }
                 }
         }
         .witnessProminent()
-        .disabled(isRequesting)
+        .allowsHitTesting(!isRequesting && !isLeaving)
         .accessibilityIdentifier("onboarding.continue")
+        .entrance(2)
+    }
+
+    @ViewBuilder private var backButton: some View {
+        if step.rawValue > initialStep.rawValue, !isRequesting, !isLeaving {
+            Button {
+                WT.hapticLight()
+                go(to: OnboardingStep(rawValue: step.rawValue - 1) ?? .welcome)
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(WT.ink)
+                    .frame(width: WT.hitMin, height: WT.hitMin)
+                    .contentShape(Circle())
+                    .glassEffect(WT.interactiveGlass, in: .circle)
+            }
+            .buttonStyle(WitnessPressStyle())
+            .padding(.leading, 16)
+            .accessibilityLabel("Back")
+            .accessibilityIdentifier("onboarding.back")
+            .transition(.opacity)
+        }
     }
 
     // MARK: - Actions
 
-    private func go(to step: OnboardingStep) {
-        guard path.last != step else { return }
-        path.append(step)
+    private func advance() {
+        WT.hapticLight()
+        switch step {
+        case .welcome: go(to: .records)
+        case .records: go(to: .permissions)
+        case .permissions: requestAndLeave()
+        }
+    }
+
+    private func go(to next: OnboardingStep) {
+        guard step != next, !isLeaving else { return }
+        withAnimation(WT.motion(WT.medium, reduce: reduceMotion)) { step = next }
+        lit = []
+        if voiceOver { focusedTitle = next }
     }
 
     /// Asks only for what has not been answered. A refused microphone still opens the camera, and
     /// RootView shows CameraRefusedView when the camera itself is refused.
-    private func requestAndFinish() {
-        guard !isRequesting else { return }
+    private func requestAndLeave() {
+        guard exit == .none else { return }
+        exit = .asking
         let permissions = store.permissions
         guard permissions.camera == .undetermined || permissions.microphone == .undetermined else {
-            onFinish()
+            leave()
             return
         }
         isRequesting = true
@@ -281,105 +290,265 @@ struct WelcomeView: View {
             await store.backend?.requestCorePermissions()
             store.backend?.refreshPermissions()
             isRequesting = false
+            leave()
+        }
+    }
+
+    /// Closes the shutter on the scene. It opens again on the viewfinder.
+    private func leave() {
+        guard store.permissions.camera == .granted else {
+            withAnimation(WT.motion(WT.medium, reduce: reduceMotion)) { exit = .none }
             onFinish()
+            return
+        }
+        guard !reduceMotion else {
+            // No shutter: fades as soon as the viewfinder is in place.
+            exit = .opening
+            onFinish()
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(50))
+                shutterOpened()
+            }
+            return
+        }
+        isLeaving = true
+        Task { @MainActor in
+            // The shutter reports when it is shut and when it is open. Never leave anyone waiting if it cannot.
+            try? await Task.sleep(for: .seconds(1.2))
+            shutterClosed()
+        }
+    }
+
+    private func shutterClosed() {
+        guard isLeaving, exit == .asking else { return }
+        WT.hapticRigid()
+        exit = .opening
+        onFinish()
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            shutterOpened()
+        }
+    }
+
+    private func shutterOpened() {
+        guard exit == .opening else { return }
+        withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) { exit = .none }
+    }
+
+    /// The viewfinder has a picture to open on, or never will.
+    private var isCameraLive: Bool {
+        if store.sessionError != nil { return true }
+        return store.isSessionReady && (store.isSimulated || store.frameHub.latestPrimary() != nil)
+    }
+
+    // MARK: - Recorded layers
+
+    /// `nil` until this iPhone's hardware is known.
+    private var gear: Gear? {
+        #if DEBUG || targetEnvironment(simulator)
+        if debugFlags.contains("unknown") { return nil }
+        #endif
+        return store.didDiscoverGear ? store.gear : nil
+    }
+
+    private var layers: [RecordedLayer] {
+        RecordedLayer.all(for: gear)
+    }
+
+    private struct Reveal: Equatable {
+        let step: OnboardingStep
+        let knowsHardware: Bool
+    }
+
+    /// Lights one layer after another, in the list and in the scene. A layer that turns up late,
+    /// because the hardware was still being read, joins in the same way.
+    private func lightLayers() async {
+        guard step == .records else { return }
+        if reduceMotion || voiceOver {
+            withAnimation(WT.reducedFade) { lit = Set(layers.map(\.id)) }
+            return
+        }
+        if lit.isEmpty { try? await Task.sleep(for: .milliseconds(620)) }
+        while !Task.isCancelled, let next = layers.first(where: { !lit.contains($0.id) }) {
+            withAnimation(WT.slow) { _ = lit.insert(next.id) }
+            try? await Task.sleep(for: .milliseconds(520))
+        }
+    }
+
+    // MARK: - Simulator hooks
+
+    #if DEBUG || targetEnvironment(simulator)
+    /// `-tab <step>-<flag>-<flag>`: unknown, alone, denied, look, compact, large, tour.
+    private var debugFlags: [String] {
+        (store.launch.tab ?? "").split(separator: "-").dropFirst().map(String.init)
+    }
+
+    /// Taps through on its own, because the screenshot tool cannot tap.
+    private func runTour() async {
+        if debugFlags.contains("alone") {
+            // As on a phone that has started before and lost its camera permission.
+            try? await Task.sleep(for: .seconds(1))
+            store.permissions.camera = .undetermined
+            store.permissions.microphone = .undetermined
+            router?.showOnboarding = false
+        }
+        guard debugFlags.contains("tour") else { return }
+        if step == .welcome {
+            try? await Task.sleep(for: .seconds(7))
+            advance()
+        }
+        if step == .records {
+            try? await Task.sleep(for: .seconds(5))
+            advance()
+        }
+        try? await Task.sleep(for: .seconds(3))
+        advance()
+    }
+    #endif
+}
+
+#if DEBUG || targetEnvironment(simulator)
+/// The smallest phone and very large text, for screenshots.
+private struct PreviewSize: ViewModifier {
+    let flags: [String]
+
+    func body(content: Content) -> some View {
+        if flags.contains("compact") {
+            content
+                .frame(width: 375, height: 667)
+                .clipped()
+                .overlay { Rectangle().strokeBorder(WT.hairline) }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if flags.contains("large") {
+            content.dynamicTypeSize(.accessibility3)
+        } else {
+            content
         }
     }
 }
+#endif
 
-// MARK: - Setup Card
+// MARK: - Name
 
-private struct SetupModeCard: View {
-    let mode: AppSetupMode
-    let isSelected: Bool
-    let action: () -> Void
+/// The app's name at poster size, still following Dynamic Type.
+private struct WelcomeName: View {
+    @ScaledMetric(relativeTo: .largeTitle) private var size: CGFloat = 56
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
-        Button(action: action) {
-            HStack(spacing: 16) {
-                Image(systemName: mode.symbol)
-                    .font(.title2)
-                    .foregroundStyle(.primary)
-                    .frame(width: 36)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(mode.title)
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                    Text(mode.detail)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundStyle(isSelected ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 20)
-            .background(Color.white.opacity(isSelected ? 0.16 : 0.08), in: shape)
-            .overlay {
-                shape.strokeBorder(Color.white.opacity(isSelected ? 0.95 : 0), lineWidth: 1.5)
-            }
-            .contentShape(shape)
-        }
-        .buttonStyle(WitnessPressStyle(pressedScale: 0.98))
-        .accessibilityLabel(mode.title)
-        .accessibilityValue(mode.detail)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityIdentifier("onboarding.mode.\(mode.rawValue)")
+        Text("Witness")
+            .font(.system(size: min(size, 84), weight: .bold))
+            .tracking(-1.6)
+            .foregroundStyle(WT.ink)
+            .lineLimit(1)
+            .minimumScaleFactor(0.5)
+            .padding(.leading, -3)
+            .accessibilityAddTraits(.isHeader)
     }
 }
 
-// MARK: - Permission Row
+// MARK: - Entrance
+
+/// Rises a little and fades in, a beat after the item before it.
+private struct Entrance: ViewModifier {
+    let order: Int
+    @State private var isShown = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(isShown ? 1 : 0)
+            .offset(y: isShown || reduceMotion ? 0 : 14)
+            .onAppear {
+                let delay = 0.12 + Double(order) * 0.07
+                withAnimation(reduceMotion ? WT.reducedFade : .spring(duration: 0.55, bounce: 0).delay(delay)) {
+                    isShown = true
+                }
+            }
+    }
+}
+
+private extension View {
+    func entrance(_ order: Int) -> some View { modifier(Entrance(order: order)) }
+}
+
+// MARK: - Permission row
 
 private struct PermissionRow: View {
     let symbol: String
     let title: String
+    let reason: String
+    let need: String
     let state: PermissionState
-    let pendingLabel: String
     let settingsID: String
 
+    @ScaledMetric(relativeTo: .body) private var symbolWidth: CGFloat = 28
+
     var body: some View {
-        HStack(spacing: 16) {
-            Image(systemName: symbol)
-                .font(.title3)
-                .frame(width: 24)
-                .accessibilityHidden(true)
-
-            Text(title)
-                .font(.body)
-
-            Spacer(minLength: 12)
-
-            switch state {
-            case .granted:
-                Label("Allowed", systemImage: "checkmark")
-                    .foregroundStyle(WT.ok)
-            case .undetermined:
-                Text(pendingLabel)
-                    .foregroundStyle(.secondary)
-            case .denied:
-                Button {
-                    WT.openAppSettings()
-                } label: {
-                    Text("Open Settings")
-                        .fontWeight(.semibold)
-                        .frame(minHeight: WT.hitMin)
-                        .contentShape(Rectangle())
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(WT.hairlineSoft)
+                .frame(height: WT.hairlineWidth)
+            HStack(alignment: .firstTextBaseline, spacing: 14) {
+                Image(systemName: symbol)
+                    .font(.body)
+                    .foregroundStyle(WT.ink)
+                    .frame(width: symbolWidth, alignment: .leading)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            name
+                            Spacer(minLength: 0)
+                            status
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            name
+                            status
+                        }
+                    }
+                    Text(reason)
+                        .font(.subheadline)
+                        .foregroundStyle(WT.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(title) is off. Open Settings")
-                .accessibilityIdentifier(settingsID)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .padding(.vertical, 14)
         }
-        .font(.subheadline)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .frame(minHeight: 60)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: state == .denied ? .contain : .combine)
+    }
+
+    private var name: some View {
+        Text(title)
+            .font(.body.weight(.semibold))
+            .foregroundStyle(WT.ink)
+    }
+
+    @ViewBuilder private var status: some View {
+        switch state {
+        case .granted:
+            Label("Allowed", systemImage: "checkmark")
+                .font(.subheadline)
+                .foregroundStyle(WT.ok)
+        case .undetermined:
+            Text(need)
+                .font(.subheadline)
+                .foregroundStyle(WT.inkSecondary)
+        case .denied:
+            Button {
+                WT.openAppSettings()
+            } label: {
+                Text("Open Settings")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(WT.ink)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.vertical, -12)
+            .accessibilityLabel("\(title) is off. Open Settings")
+            .accessibilityIdentifier(settingsID)
+        }
     }
 }

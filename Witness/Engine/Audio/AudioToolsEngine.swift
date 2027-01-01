@@ -160,338 +160,6 @@ private enum RealFFT {
     }
 }
 
-// MARK: - Room Tone Analyzer (Pure-Swift Testable)
-
-/// Analyzes mono room-tone audio in 100 ms (10 Hz) blocks:
-/// rolling p10/median noise floor, 3-band biquad energy (`<200 Hz`, `200–2500 Hz`, `>2500 Hz`),
-/// K-weighted LUFS-M, 10 Hz RMS trace, and debounced `> +8 dB` spike detection.
-final class RoomToneAnalyzer: @unchecked Sendable {
-    static let spikeThresholdDB: Float = 8.0
-    static let silenceFloorDB: Float = -90.0
-    static let minBaselineBlocks: Int = 5
-    static let spikeDebounceSeconds: Double = 0.35
-    private static let rollingWindowBlocks: Int = 300 // 30 s at 10 Hz
-    private static let maxHistoryBlocks: Int = 1200   // 120 s at 10 Hz
-    private static let bandSmoothBlocks: Int = 10     // 1 s band average
-
-    private let lock = NSLock()
-    private var sampleRate: Double
-    private var _targetSeconds: Double
-    private var blockLen: Int
-    private var hasHighBand: Bool
-
-    // 4th-order (cascaded 2× Butterworth) band-splitting biquads.
-    private var lowLP1: AudioBiquad
-    private var lowLP2: AudioBiquad
-    private var midHP1: AudioBiquad
-    private var midHP2: AudioBiquad
-    private var midLP1: AudioBiquad
-    private var midLP2: AudioBiquad
-    private var highHP1: AudioBiquad
-    private var highHP2: AudioBiquad
-    private var kShelf: AudioBiquad
-    private var kHP: AudioBiquad
-
-    // Current 100 ms block accumulators.
-    private var curCount: Int = 0
-    private var curSumSq: Double = 0
-    private var curPeak: Float = 0
-    private var curLowSq: Double = 0
-    private var curMidSq: Double = 0
-    private var curHighSq: Double = 0
-    private var curKSq: Double = 0
-
-    // Session-level metrics.
-    private var totalSamples: Int64 = 0
-    private var completedBlocks: Int = 0
-    private var recentRMSDB: [Float] = []
-    private var historyDB: [Float] = []
-    private var recentLowMS: [Double] = []
-    private var recentMidMS: [Double] = []
-    private var recentHighMS: [Double] = []
-    private var recentKMS: [Double] = []
-    private var spikes: [RoomToneSpike] = []
-    private var lastSpikeEndS: Double = -1e9
-    private var noiseFloorDBFS: Float = AudioMeterEngine.floorDB
-    private var currentRMSDBFS: Float = AudioMeterEngine.floorDB
-    private var peakDBFS: Float = AudioMeterEngine.floorDB
-    private var lufsM: Float = AudioMeterEngine.floorDB
-    private var lowBandDB: Float = AudioMeterEngine.floorDB
-    private var midBandDB: Float = AudioMeterEngine.floorDB
-    private var highBandDB: Float = AudioMeterEngine.floorDB
-
-    init(sampleRate: Double = 48_000, targetSeconds: Double = 15) {
-        let sr = (sampleRate.isFinite && sampleRate > 0) ? sampleRate : 48_000
-        self.sampleRate = sr
-        self._targetSeconds = max(1.0, targetSeconds.isFinite ? targetSeconds : 15.0)
-        self.blockLen = max(1, Int((sr * 0.1).rounded()))
-        self.hasHighBand = sr > 5200.0
-        self.lowLP1 = AudioBiquad.lowPass(fc: 200.0, sampleRate: sr)
-        self.lowLP2 = AudioBiquad.lowPass(fc: 200.0, sampleRate: sr)
-        self.midHP1 = AudioBiquad.highPass(fc: 200.0, sampleRate: sr)
-        self.midHP2 = AudioBiquad.highPass(fc: 200.0, sampleRate: sr)
-        self.midLP1 = AudioBiquad.lowPass(fc: 2500.0, sampleRate: sr)
-        self.midLP2 = AudioBiquad.lowPass(fc: 2500.0, sampleRate: sr)
-        self.highHP1 = AudioBiquad.highPass(fc: 2500.0, sampleRate: sr)
-        self.highHP2 = AudioBiquad.highPass(fc: 2500.0, sampleRate: sr)
-        let kw = AudioBiquad.kWeighting(sampleRate: sr)
-        self.kShelf = kw.shelf
-        self.kHP = kw.highPass
-    }
-
-    var targetSeconds: Double {
-        lock.withLock { _targetSeconds }
-    }
-
-    var elapsedSeconds: Double {
-        lock.withLock { Double(totalSamples) / sampleRate }
-    }
-
-    func setTargetSeconds(_ seconds: Double) {
-        guard seconds.isFinite, seconds > 0 else { return }
-        lock.withLock { _targetSeconds = seconds }
-    }
-
-    func setSampleRate(_ newRate: Double) {
-        guard newRate.isFinite, newRate > 0 else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        guard abs(newRate - sampleRate) > 1.0 else { return }
-        sampleRate = newRate
-        blockLen = max(1, Int((newRate * 0.1).rounded()))
-        hasHighBand = newRate > 5200.0
-        rebuildFiltersLocked()
-        clearAccumulatorsLocked()
-    }
-
-    func reset(targetSeconds: Double? = nil) {
-        lock.lock()
-        defer { lock.unlock() }
-        if let targetSeconds, targetSeconds.isFinite, targetSeconds > 0 {
-            _targetSeconds = targetSeconds
-        }
-        rebuildFiltersLocked()
-        clearAccumulatorsLocked()
-    }
-
-    func process(_ mono: [Float]) {
-        guard !mono.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
-
-        var lp1 = lowLP1, lp2 = lowLP2
-        var mhp1 = midHP1, mhp2 = midHP2, mlp1 = midLP1, mlp2 = midLP2
-        var hhp1 = highHP1, hhp2 = highHP2
-        var ks = kShelf, kh = kHP
-        let doHigh = hasHighBand
-
-        mono.withUnsafeBufferPointer { buf in
-            guard let ptr = buf.baseAddress else { return }
-            for i in 0..<mono.count {
-                let raw = ptr[i]
-                let x = raw.isFinite ? raw : 0
-                let ax = abs(x)
-                if ax > curPeak { curPeak = ax }
-
-                let xd = Double(x)
-                curSumSq += xd * xd
-
-                let lo = lp2.process(lp1.process(xd))
-                curLowSq += lo * lo
-
-                let mid = mlp2.process(mlp1.process(mhp2.process(mhp1.process(xd))))
-                curMidSq += mid * mid
-
-                if doHigh {
-                    let hi = hhp2.process(hhp1.process(xd))
-                    curHighSq += hi * hi
-                }
-
-                let kw = kh.process(ks.process(xd))
-                curKSq += kw * kw
-
-                curCount += 1
-                totalSamples += 1
-
-                if curCount >= blockLen {
-                    finishBlockLocked()
-                }
-            }
-        }
-
-        lowLP1 = lp1; lowLP2 = lp2
-        midHP1 = mhp1; midHP2 = mhp2; midLP1 = mlp1; midLP2 = mlp2
-        highHP1 = hhp1; highHP2 = hhp2
-        kShelf = ks; kHP = kh
-    }
-
-    func snapshot(phase: RoomToneSnapshot.Phase = .recording) -> RoomToneSnapshot {
-        lock.withLock {
-            RoomToneSnapshot(
-                phase: phase,
-                countdownRemaining: 0,
-                targetSeconds: _targetSeconds,
-                elapsedSeconds: Double(totalSamples) / sampleRate,
-                noiseFloorDBFS: noiseFloorDBFS,
-                currentRMSDBFS: currentRMSDBFS,
-                peakDBFS: peakDBFS,
-                lufsM: lufsM,
-                lowBandDB: lowBandDB,
-                midBandDB: midBandDB,
-                highBandDB: highBandDB,
-                spikes: spikes,
-                historyDB: historyDB,
-                savedPath: nil,
-                attachedBundleName: nil,
-                errorMessage: nil
-            )
-        }
-    }
-
-    private func finishBlockLocked() {
-        let inv = 1.0 / Double(curCount)
-        let blockStartS = Double(completedBlocks * blockLen) / sampleRate
-        let blockEndS = Double((completedBlocks + 1) * blockLen) / sampleRate
-        completedBlocks += 1
-
-        let rmsDB = AudioMeterEngine.dbFromMeanSquare(curSumSq * inv)
-        let blkPeakDB = AudioMeterEngine.dbFromLinear(curPeak)
-        let lowMS = curLowSq * inv
-        let midMS = curMidSq * inv
-        let highMS = hasHighBand ? (curHighSq * inv) : 0
-        let kMS = curKSq * inv
-
-        curCount = 0
-        curSumSq = 0
-        curPeak = 0
-        curLowSq = 0
-        curMidSq = 0
-        curHighSq = 0
-        curKSq = 0
-
-        currentRMSDBFS = rmsDB
-        if blkPeakDB > peakDBFS { peakDBFS = blkPeakDB }
-
-        // Spike detection against prior non-silent baseline (ignoring pure digital silence < -90 dBFS).
-        if rmsDB >= Self.silenceFloorDB {
-            let validPrior = recentRMSDB.filter { $0 >= Self.silenceFloorDB }
-            if validPrior.count >= Self.minBaselineBlocks {
-                let sorted = validPrior.sorted()
-                let p10 = Self.percentile(sorted, 0.10)
-                let med = Self.percentile(sorted, 0.50)
-                let baseline = min(med, p10 + 3.0)
-                let delta = rmsDB - baseline
-                if delta > Self.spikeThresholdDB {
-                    if !spikes.isEmpty, (blockStartS - lastSpikeEndS) < Self.spikeDebounceSeconds {
-                        let lastIdx = spikes.count - 1
-                        spikes[lastIdx].peakDBFS = max(spikes[lastIdx].peakDBFS, blkPeakDB)
-                        spikes[lastIdx].deltaAboveFloorDB = max(spikes[lastIdx].deltaAboveFloorDB, delta)
-                    } else {
-                        spikes.append(RoomToneSpike(
-                            atSeconds: blockStartS,
-                            peakDBFS: blkPeakDB,
-                            deltaAboveFloorDB: delta
-                        ))
-                    }
-                    lastSpikeEndS = blockEndS
-                }
-            }
-        }
-
-        // Update rolling noise floor (p10 once >= 10 non-silent blocks, else median).
-        recentRMSDB.append(rmsDB)
-        if recentRMSDB.count > Self.rollingWindowBlocks {
-            recentRMSDB.removeFirst(recentRMSDB.count - Self.rollingWindowBlocks)
-        }
-        let validAll = recentRMSDB.filter { $0 >= Self.silenceFloorDB }
-        if !validAll.isEmpty {
-            let sorted = validAll.sorted()
-            noiseFloorDBFS = sorted.count >= 10
-                ? Self.percentile(sorted, 0.10)
-                : Self.percentile(sorted, 0.50)
-        } else {
-            noiseFloorDBFS = Self.percentile(recentRMSDB.sorted(), 0.50)
-        }
-
-        historyDB.append(rmsDB)
-        if historyDB.count > Self.maxHistoryBlocks {
-            historyDB.removeFirst(historyDB.count - Self.maxHistoryBlocks)
-        }
-
-        // Smoothed 1 s band levels.
-        Self.pushCapped(&recentLowMS, lowMS, maxCount: Self.bandSmoothBlocks)
-        Self.pushCapped(&recentMidMS, midMS, maxCount: Self.bandSmoothBlocks)
-        Self.pushCapped(&recentHighMS, highMS, maxCount: Self.bandSmoothBlocks)
-        lowBandDB = AudioMeterEngine.dbFromMeanSquare(recentLowMS.reduce(0, +) / Double(recentLowMS.count))
-        midBandDB = AudioMeterEngine.dbFromMeanSquare(recentMidMS.reduce(0, +) / Double(recentMidMS.count))
-        highBandDB = hasHighBand
-            ? AudioMeterEngine.dbFromMeanSquare(recentHighMS.reduce(0, +) / Double(recentHighMS.count))
-            : AudioMeterEngine.floorDB
-
-        // 400 ms LUFS-M (4 × 100 ms).
-        Self.pushCapped(&recentKMS, kMS, maxCount: 4)
-        lufsM = AudioMeterEngine.lufsFromMeanSquare(recentKMS.reduce(0, +) / Double(recentKMS.count))
-    }
-
-    private func rebuildFiltersLocked() {
-        lowLP1 = AudioBiquad.lowPass(fc: 200.0, sampleRate: sampleRate)
-        lowLP2 = AudioBiquad.lowPass(fc: 200.0, sampleRate: sampleRate)
-        midHP1 = AudioBiquad.highPass(fc: 200.0, sampleRate: sampleRate)
-        midHP2 = AudioBiquad.highPass(fc: 200.0, sampleRate: sampleRate)
-        midLP1 = AudioBiquad.lowPass(fc: 2500.0, sampleRate: sampleRate)
-        midLP2 = AudioBiquad.lowPass(fc: 2500.0, sampleRate: sampleRate)
-        highHP1 = AudioBiquad.highPass(fc: 2500.0, sampleRate: sampleRate)
-        highHP2 = AudioBiquad.highPass(fc: 2500.0, sampleRate: sampleRate)
-        let kw = AudioBiquad.kWeighting(sampleRate: sampleRate)
-        kShelf = kw.shelf
-        kHP = kw.highPass
-    }
-
-    private func clearAccumulatorsLocked() {
-        curCount = 0
-        curSumSq = 0
-        curPeak = 0
-        curLowSq = 0
-        curMidSq = 0
-        curHighSq = 0
-        curKSq = 0
-        totalSamples = 0
-        completedBlocks = 0
-        recentRMSDB.removeAll(keepingCapacity: true)
-        historyDB.removeAll(keepingCapacity: true)
-        recentLowMS.removeAll(keepingCapacity: true)
-        recentMidMS.removeAll(keepingCapacity: true)
-        recentHighMS.removeAll(keepingCapacity: true)
-        recentKMS.removeAll(keepingCapacity: true)
-        spikes.removeAll(keepingCapacity: true)
-        lastSpikeEndS = -1e9
-        noiseFloorDBFS = AudioMeterEngine.floorDB
-        currentRMSDBFS = AudioMeterEngine.floorDB
-        peakDBFS = AudioMeterEngine.floorDB
-        lufsM = AudioMeterEngine.floorDB
-        lowBandDB = AudioMeterEngine.floorDB
-        midBandDB = AudioMeterEngine.floorDB
-        highBandDB = AudioMeterEngine.floorDB
-    }
-
-    private static func pushCapped(_ arr: inout [Double], _ val: Double, maxCount: Int) {
-        arr.append(val)
-        if arr.count > maxCount {
-            arr.removeFirst(arr.count - maxCount)
-        }
-    }
-
-    private static func percentile(_ sorted: [Float], _ p: Double) -> Float {
-        guard !sorted.isEmpty else { return AudioMeterEngine.floorDB }
-        if sorted.count == 1 { return sorted[0] }
-        let pos = max(0.0, min(1.0, p)) * Double(sorted.count - 1)
-        let lo = Int(pos.rounded(.down))
-        let hi = min(sorted.count - 1, lo + 1)
-        let frac = Float(pos - Double(lo))
-        return sorted[lo] + (sorted[hi] - sorted[lo]) * frac
-    }
-}
-
 // MARK: - Impulse Response Analyzer (Pure-Swift Testable)
 
 /// ISO 3382-1 acoustic impulse-response analyzer with iterative Lundeby noise-floor truncation,
@@ -1986,10 +1654,10 @@ enum WaveformAnalyzer {
     }
 }
 
-// MARK: - Audio Tools Engine (Route Control, Standalone AVAudioEngine, Room Tone, Wild Track, IR)
+// MARK: - Audio Tools Engine (Route Control, Standalone AVAudioEngine, Wild Track, IR)
 
 /// Manages `AVAudioSession` route inspection/control and the standalone unprocessed `AVAudioEngine`
-/// (`.measurement` mode) for `SessionOwner.audioOnly`, including live Room Tone, Wild Track, and
+/// (`.measurement` mode) for `SessionOwner.audioOnly`, including live Wild Track and
 /// Clap/Sweep Impulse Response capture.
 final class AudioToolsEngine: @unchecked Sendable {
     enum AudioToolsError: Swift.Error, LocalizedError {
@@ -2021,7 +1689,6 @@ final class AudioToolsEngine: @unchecked Sendable {
     private var _activeSampleRate: Double = 48_000
     private var _activeChannels: Int = 1
     private var _orientation: UIInterfaceOrientation = .portrait
-    private var _roomToneSnap = RoomToneSnapshot()
     private var _irSnap = IRSnapshot()
     private var _isRecordingWild: Bool = false
     private var _wildElapsed: Double = 0
@@ -2032,7 +1699,6 @@ final class AudioToolsEngine: @unchecked Sendable {
 
     private var _onRouteChange: (@Sendable (AudioRouteInfo) -> Void)?
     private var _onMeter: (@Sendable (AudioMeterSnapshot) -> Void)?
-    private var _onRoomTone: (@Sendable (RoomToneSnapshot) -> Void)?
     private var _onWildTrack: (@Sendable (Bool, Double, WildTrackInfo?) -> Void)?
     private var _onIR: (@Sendable (IRSnapshot) -> Void)?
     private var _onError: (@Sendable (String) -> Void)?
@@ -2046,51 +1712,12 @@ final class AudioToolsEngine: @unchecked Sendable {
     private var tapInstalled: Bool = false
     private var lastOpenBluetooth: Bool = false
     private var lastMeterEmitHost: Double = 0
-    private var lastRoomToneEmitHost: Double = 0
     private var lastWildEmitHost: Double = 0
     private var lastIREmitHost: Double = 0
 
-    private var roomToneRun: RoomToneRun?
-    private var roomToneGeneration: UInt64 = 0
     private var wildRun: WildTrackRun?
     private var irRun: IRRun?
     private var irGeneration: UInt64 = 0
-
-    private final class RoomToneRun {
-        let generation: UInt64
-        let audioDir: URL
-        let attachedBundleName: String?
-        let analyzer: RoomToneAnalyzer
-        var phase: RoomToneSnapshot.Phase
-        var countdownRemaining: Int
-        var countdownTimer: DispatchSourceTimer?
-        var writer: StreamingWAVWriter?
-        var finalWAVURL: URL?
-        var tempWAVURL: URL?
-        var tempDirURL: URL?
-        var finishing: Bool = false
-
-        init(generation: UInt64, audioDir: URL, attachedBundleName: String?, sampleRate: Double, targetSeconds: Double, countdown: Int) {
-            self.generation = generation
-            self.audioDir = audioDir
-            self.attachedBundleName = attachedBundleName
-            self.analyzer = RoomToneAnalyzer(sampleRate: sampleRate, targetSeconds: targetSeconds)
-            self.countdownRemaining = countdown
-            self.phase = countdown > 0 ? .countdown : .recording
-        }
-
-        func cleanupTempFiles() {
-            let fm = FileManager.default
-            if let tmp = tempWAVURL {
-                try? fm.removeItem(at: tmp)
-                tempWAVURL = nil
-            }
-            if let dir = tempDirURL {
-                try? fm.removeItem(at: dir)
-                tempDirURL = nil
-            }
-        }
-    }
 
     private final class MicModeObserver: NSObject, @unchecked Sendable {
         private static let keyPath = "activeMicrophoneMode"
@@ -2253,10 +1880,6 @@ final class AudioToolsEngine: @unchecked Sendable {
         get { stateLock.withLock { _onMeter } }
         set { stateLock.withLock { _onMeter = newValue } }
     }
-    var onRoomTone: (@Sendable (RoomToneSnapshot) -> Void)? {
-        get { stateLock.withLock { _onRoomTone } }
-        set { stateLock.withLock { _onRoomTone = newValue } }
-    }
     var onWildTrack: (@Sendable (Bool, Double, WildTrackInfo?) -> Void)? {
         get { stateLock.withLock { _onWildTrack } }
         set { stateLock.withLock { _onWildTrack = newValue } }
@@ -2277,7 +1900,6 @@ final class AudioToolsEngine: @unchecked Sendable {
     }
 
     var isRunning: Bool { stateLock.withLock { _isRunning } }
-    var roomToneSnapshot: RoomToneSnapshot { stateLock.withLock { _roomToneSnap } }
     var irSnapshot: IRSnapshot { stateLock.withLock { _irSnap } }
     var isRecordingWildTrack: Bool { stateLock.withLock { _isRecordingWild } }
     var wildTrackElapsed: Double { stateLock.withLock { _wildElapsed } }
@@ -3020,7 +2642,7 @@ final class AudioToolsEngine: @unchecked Sendable {
         wantsEngineRunning = true
     }
 
-    /// Stops any active capture (saving in-progress room tone / wild track, cancelling unfinished IR)
+    /// Stops any active capture (saving in-progress wild track, cancelling unfinished IR)
     /// and tears down the standalone `AVAudioEngine`.
     func close() async {
         let t0 = ClockSync.hostTimeNow()
@@ -3029,11 +2651,6 @@ final class AudioToolsEngine: @unchecked Sendable {
             workQueue.async { [self] in
                 self.wantsEngineRunning = false
                 self.wasInterruptedWhileOpen = false
-                self.roomToneGeneration &+= 1
-                if let rt = self.roomToneRun {
-                    let shouldDiscard = (rt.phase == .countdown)
-                    _ = self.finalizeRoomToneOnQueue(rt, discard: shouldDiscard)
-                }
                 if let wt = self.wildRun {
                     _ = self.finalizeWildTrackOnQueue(wt, discard: false)
                 } else {
@@ -3052,15 +2669,6 @@ final class AudioToolsEngine: @unchecked Sendable {
         syncOnWorkQueue {
             self.wantsEngineRunning = false
             self.wasInterruptedWhileOpen = false
-            self.roomToneGeneration &+= 1
-            if let rt = self.roomToneRun {
-                rt.countdownTimer?.cancel()
-                rt.countdownTimer = nil
-                rt.writer?.closeSync()
-                rt.writer = nil
-                rt.cleanupTempFiles()
-                self.roomToneRun = nil
-            }
             if let wt = self.wildRun {
                 wt.writer.closeSync()
                 self.wildRun = nil
@@ -3082,7 +2690,7 @@ final class AudioToolsEngine: @unchecked Sendable {
     }
 
     /// Feeds externally supplied planar PCM (e.g. `SimulatorEngine` or unit tests) through the exact
-    /// same metering, Room Tone, Wild Track, and IR capture pipeline.
+    /// same metering, Wild Track, and IR capture pipeline.
     func ingestExternalPCM(planar: [[Float]], sampleRate: Double, tHost: Double) {
         guard !planar.isEmpty, !planar[0].isEmpty, sampleRate > 0, sampleRate.isFinite else { return }
         workQueue.async { [self] in
@@ -3091,7 +2699,7 @@ final class AudioToolsEngine: @unchecked Sendable {
     }
 
     /// Ensures the standalone `AVAudioEngine` is running before starting a capture tool so
-    /// Room Tone / Wild Track / IR never silently hang at 0 frames when `engine == nil`.
+    /// Wild Track and IR never silently hang at 0 frames when `engine == nil`.
     private func ensureEngineRunningOnQueue() throws {
         if let eng = engine, eng.isRunning { return }
         if engine != nil {
@@ -3214,7 +2822,7 @@ final class AudioToolsEngine: @unchecked Sendable {
     ) {
         switch type {
         case .began:
-            let hadCapture = (roomToneRun != nil || wildRun != nil || irRun != nil)
+            let hadCapture = wildRun != nil || irRun != nil
             guard engine != nil || wantsEngineRunning || hadCapture else { return }
             AppLogger.info("audio", "AVAudioSession interruption began")
             wasInterruptedWhileOpen = wantsEngineRunning
@@ -3248,7 +2856,7 @@ final class AudioToolsEngine: @unchecked Sendable {
     }
 
     private func handleMediaServicesResetOnQueue() {
-        let hadCapture = (roomToneRun != nil || wildRun != nil || irRun != nil)
+        let hadCapture = wildRun != nil || irRun != nil
         guard engine != nil || wantsEngineRunning || hadCapture else { return }
         AppLogger.warn("audio", "AVAudioSession media services were reset")
         wasInterruptedWhileOpen = false
@@ -3272,11 +2880,6 @@ final class AudioToolsEngine: @unchecked Sendable {
 
     private func abortActiveCapturesOnQueue(reason: String, notifyError: Bool) {
         var stoppedAny = false
-        if let rt = roomToneRun {
-            stoppedAny = true
-            let shouldDiscard = (rt.phase == .countdown)
-            _ = finalizeRoomToneOnQueue(rt, discard: shouldDiscard)
-        }
         if let wt = wildRun {
             stoppedAny = true
             _ = finalizeWildTrackOnQueue(wt, discard: false)
@@ -3294,11 +2897,6 @@ final class AudioToolsEngine: @unchecked Sendable {
 
     private func abortIncompatibleCapturesOnQueue(sampleRate: Double, channels: Int, routeChanged: Bool) {
         let outCh = min(2, max(1, channels))
-        if let rt = roomToneRun, rt.phase == .recording, let w = rt.writer,
-           abs(w.sampleRate - sampleRate) > 1.0 || w.channels != outCh {
-            _ = finalizeRoomToneOnQueue(rt, discard: false)
-            onError?("Room tone stopped: audio format changed")
-        }
         if let wt = wildRun,
            abs(wt.sampleRate - sampleRate) > 1.0 || wt.writer.channels != outCh {
             _ = finalizeWildTrackOnQueue(wt, discard: false)
@@ -3372,281 +2970,12 @@ final class AudioToolsEngine: @unchecked Sendable {
             onMeter?(snap)
         }
 
-        if let rt = roomToneRun, rt.phase == .recording, !rt.finishing {
-            feedRoomToneOnQueue(rt, planar: planar, sampleRate: sampleRate, tHost: tHost, now: now)
-        }
         if let wt = wildRun {
             feedWildTrackOnQueue(wt, planar: planar, sampleRate: sampleRate, tHost: tHost, now: now)
         }
         if let ir = irRun, ir.phase == .armed || ir.phase == .capturing {
             feedIROnQueue(ir, mono: planar[0], sampleRate: sampleRate, tHost: tHost, now: now)
         }
-    }
-
-    // MARK: - Room Tone Recording (10/15/30 s, 3 s silent countdown, +10 s extend)
-
-    func startRoomTone(
-        seconds: Int,
-        audioDirectory: URL,
-        attachedBundleName: String? = nil,
-        countdownSeconds: Int = 3
-    ) {
-        let target = Double(max(1, seconds))
-        let countdown = max(0, countdownSeconds)
-        workQueue.async { [self] in
-            if let existing = self.roomToneRun {
-                existing.countdownTimer?.cancel()
-                existing.countdownTimer = nil
-                existing.writer?.closeSync()
-                existing.writer = nil
-                existing.cleanupTempFiles()
-                self.roomToneRun = nil
-            }
-            self.roomToneGeneration &+= 1
-            let gen = self.roomToneGeneration
-            do {
-                try self.ensureEngineRunningOnQueue()
-            } catch {
-                AppLogger.error("audio", "room tone start failed: \(error.localizedDescription)")
-                var snap = RoomToneSnapshot()
-                snap.phase = .failed
-                snap.targetSeconds = target
-                snap.attachedBundleName = attachedBundleName
-                snap.errorMessage = error.localizedDescription
-                self.publishRoomTone(snap)
-                self.onError?("Room tone failed: \(error.localizedDescription)")
-                return
-            }
-            let sr = self.stateLock.withLock { self._activeSampleRate }
-            let run = RoomToneRun(
-                generation: gen,
-                audioDir: audioDirectory,
-                attachedBundleName: attachedBundleName,
-                sampleRate: sr,
-                targetSeconds: target,
-                countdown: countdown
-            )
-            self.roomToneRun = run
-
-            if countdown > 0 {
-                var snap = RoomToneSnapshot()
-                snap.phase = .countdown
-                snap.countdownRemaining = countdown
-                snap.targetSeconds = target
-                snap.attachedBundleName = attachedBundleName
-                self.publishRoomTone(snap)
-
-                let timer = DispatchSource.makeTimerSource(queue: self.workQueue)
-                timer.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(20))
-                timer.setEventHandler { [weak self] in
-                    guard let self, let cur = self.roomToneRun, cur.generation == gen, cur.phase == .countdown else { return }
-                    cur.countdownRemaining -= 1
-                    if cur.countdownRemaining > 0 {
-                        var s = RoomToneSnapshot()
-                        s.phase = .countdown
-                        s.countdownRemaining = cur.countdownRemaining
-                        s.targetSeconds = cur.analyzer.targetSeconds
-                        s.attachedBundleName = cur.attachedBundleName
-                        self.publishRoomTone(s)
-                    } else {
-                        cur.countdownTimer?.cancel()
-                        cur.countdownTimer = nil
-                        self.beginRoomToneRecordingOnQueue(cur)
-                    }
-                }
-                timer.resume()
-                run.countdownTimer = timer
-            } else {
-                self.beginRoomToneRecordingOnQueue(run)
-            }
-        }
-    }
-
-    func extendRoomTone(by seconds: Int = 10) {
-        let add = Double(max(1, seconds))
-        workQueue.async { [self] in
-            guard let run = self.roomToneRun, !run.finishing else { return }
-            let updated = run.analyzer.targetSeconds + add
-            run.analyzer.setTargetSeconds(updated)
-            var snap = run.analyzer.snapshot(phase: run.phase)
-            snap.countdownRemaining = run.phase == .countdown ? run.countdownRemaining : 0
-            snap.attachedBundleName = run.attachedBundleName
-            self.publishRoomTone(snap)
-        }
-    }
-
-    @discardableResult
-    func stopRoomTone(discard: Bool = false) async -> RoomToneSnapshot {
-        await withCheckedContinuation { (cont: CheckedContinuation<RoomToneSnapshot, Never>) in
-            workQueue.async { [self] in
-                guard let run = self.roomToneRun else {
-                    cont.resume(returning: self.roomToneSnapshot)
-                    return
-                }
-                let shouldDiscard = discard || run.phase == .countdown
-                let snap = self.finalizeRoomToneOnQueue(run, discard: shouldDiscard)
-                cont.resume(returning: snap)
-            }
-        }
-    }
-
-    private func beginRoomToneRecordingOnQueue(_ run: RoomToneRun) {
-        let finalURL = run.audioDir.appending(path: "room_tone.wav")
-        do {
-            try ensureEngineRunningOnQueue()
-            let fm = FileManager.default
-            try fm.createDirectory(at: run.audioDir, withIntermediateDirectories: true)
-            // Record to a same-volume temp file ending in `.wav` (StreamingWAVWriter picks CAF
-            // for any other extension) so discarding or failing a re-take preserves the prior WAV.
-            let tempDir = try? fm.url(
-                for: .itemReplacementDirectory,
-                in: .userDomainMask,
-                appropriateFor: finalURL,
-                create: true
-            )
-            let tempURL = (tempDir ?? run.audioDir).appending(
-                path: tempDir != nil ? "room_tone.tmp.wav" : ".room_tone.tmp.wav"
-            )
-            run.finalWAVURL = finalURL
-            run.tempDirURL = tempDir
-            run.tempWAVURL = tempURL
-
-            let (sr, ch) = stateLock.withLock { (_activeSampleRate, _activeChannels) }
-            let outChannels = min(2, max(1, ch))
-            let writer = try StreamingWAVWriter(
-                url: tempURL,
-                sampleRate: sr,
-                channels: outChannels,
-                bitDepth: 24
-            )
-            run.analyzer.setSampleRate(sr)
-            run.analyzer.reset()
-            run.writer = writer
-            run.phase = .recording
-            lastRoomToneEmitHost = 0
-            var snap = run.analyzer.snapshot(phase: .recording)
-            snap.attachedBundleName = run.attachedBundleName
-            publishRoomTone(snap)
-        } catch {
-            run.cleanupTempFiles()
-            roomToneRun = nil
-            var snap = RoomToneSnapshot()
-            snap.phase = .failed
-            snap.targetSeconds = run.analyzer.targetSeconds
-            snap.attachedBundleName = run.attachedBundleName
-            snap.errorMessage = error.localizedDescription
-            publishRoomTone(snap)
-            onError?("Room tone failed: \(error.localizedDescription)")
-        }
-    }
-
-    private func feedRoomToneOnQueue(
-        _ run: RoomToneRun,
-        planar: [[Float]],
-        sampleRate: Double,
-        tHost: Double,
-        now: Double
-    ) {
-        if let writer = run.writer {
-            if writer.lastError != nil {
-                _ = finalizeRoomToneOnQueue(run, discard: false)
-                return
-            }
-            let outCh = min(2, max(1, planar.count))
-            if abs(writer.sampleRate - sampleRate) > 1.0 || writer.channels != outCh {
-                _ = finalizeRoomToneOnQueue(run, discard: false)
-                onError?("Room tone stopped: audio format changed")
-                return
-            }
-            let chSlice = Array(planar.prefix(writer.channels))
-            writer.append(planar: chSlice, tHost: tHost)
-        }
-        run.analyzer.process(planar[0])
-
-        if run.analyzer.elapsedSeconds >= run.analyzer.targetSeconds {
-            _ = finalizeRoomToneOnQueue(run, discard: false)
-            return
-        }
-        if now - lastRoomToneEmitHost >= 0.1 {
-            lastRoomToneEmitHost = now
-            var snap = run.analyzer.snapshot(phase: .recording)
-            snap.attachedBundleName = run.attachedBundleName
-            publishRoomTone(snap)
-        }
-    }
-
-    private func finalizeRoomToneOnQueue(_ run: RoomToneRun, discard: Bool) -> RoomToneSnapshot {
-        run.finishing = true
-        run.countdownTimer?.cancel()
-        run.countdownTimer = nil
-        if roomToneRun === run {
-            roomToneRun = nil
-        }
-
-        let writer = run.writer
-        run.writer = nil
-        writer?.closeSync()
-
-        if discard {
-            run.cleanupTempFiles()
-            let idle = RoomToneSnapshot(phase: .idle, targetSeconds: run.analyzer.targetSeconds)
-            publishRoomTone(idle)
-            return idle
-        }
-
-        let failRoomTone: (String) -> RoomToneSnapshot = { [self] message in
-            run.cleanupTempFiles()
-            AppLogger.error("audio", "room tone finalize failed: \(message)")
-            var failed = run.analyzer.snapshot(phase: .failed)
-            failed.attachedBundleName = run.attachedBundleName
-            failed.errorMessage = message
-            self.publishRoomTone(failed)
-            self.onError?("Room tone failed: \(message)")
-            return failed
-        }
-
-        if let writeErr = writer?.lastError {
-            return failRoomTone(writeErr.localizedDescription)
-        }
-        guard let writer, writer.framesWritten > 0 else {
-            return failRoomTone("No audio frames were recorded")
-        }
-        guard let tempURL = run.tempWAVURL else {
-            return failRoomTone("Temporary recording file missing")
-        }
-        let finalURL = run.finalWAVURL ?? run.audioDir.appending(path: "room_tone.wav")
-        do {
-            let fm = FileManager.default
-            if fm.fileExists(atPath: finalURL.path) {
-                _ = try fm.replaceItemAt(finalURL, withItemAt: tempURL)
-            } else {
-                try fm.moveItem(at: tempURL, to: finalURL)
-            }
-            run.tempWAVURL = nil
-            run.cleanupTempFiles()
-        } catch {
-            return failRoomTone(error.localizedDescription)
-        }
-
-        var snap = run.analyzer.snapshot(phase: .done)
-        snap.savedPath = "audio/room_tone.wav"
-        snap.attachedBundleName = run.attachedBundleName
-        let jsonURL = run.audioDir.appending(path: "room_tone.json")
-        do {
-            try SafeJSON.writeEncodable(snap, to: jsonURL)
-        } catch {
-            AppLogger.error("audio", "failed to write room_tone.json: \(error.localizedDescription)")
-        }
-        publishRoomTone(snap)
-        return snap
-    }
-
-    private func publishRoomTone(_ snap: RoomToneSnapshot) {
-        let cb = stateLock.withLock { () -> (@Sendable (RoomToneSnapshot) -> Void)? in
-            _roomToneSnap = snap
-            return _onRoomTone
-        }
-        cb?(snap)
     }
 
     // MARK: - Wild Track Recording (`audio/wild_<nn>_<slug>.wav` + `audio/wild_tracks.json`)

@@ -120,8 +120,6 @@ struct Setup: Codable, Equatable, Sendable {
         /// Sync chirp/beep for external camera alignment (0.35 s 1->6 kHz sweep).
         var beep = true
         var volume = 0.85
-        /// Default room-tone duration in seconds (10, 15, 30).
-        var roomToneSeconds = 15
     }
 
     struct Look: Codable, Equatable, Sendable {
@@ -261,6 +259,7 @@ struct Setup: Codable, Equatable, Sendable {
     var live = true
     var lidar = true
     var depth = true
+    @StereoDepthFlag var stereoDepth = false
     var light = Light()
     /// Secondary room camera shutter denominator (`1/shutter`); 0 = auto fast.
     var shutter = 0.0
@@ -271,8 +270,24 @@ struct Setup: Codable, Equatable, Sendable {
     var screen = Screen()
     var files = Files()
     var hdri = HDRI()
-    /// Ordered enabled step rawValues for guided "Do It All" workflow.
-    var doItAllSteps: [String] = ["scan", "hdri", "take", "cleanPlate", "roomTone"]
+
+    /// Keep the ordered array of raw values on disk, ignoring steps retired since the preset was saved.
+    @propertyWrapper
+    struct GuidedSteps: Codable, Equatable, Sendable {
+        var wrappedValue = DoItAllStep.allCases.map(\.rawValue)
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            wrappedValue = try [String](from: decoder).filter { DoItAllStep(rawValue: $0) != nil }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            try wrappedValue.encode(to: encoder)
+        }
+    }
+
+    @GuidedSteps var doItAllSteps: [String]
 
     init(_ change: (inout Setup) -> Void = { _ in }) { change(&self) }
     func with(_ change: (inout Setup) -> Void) -> Setup { var s = self; change(&s); return s }
@@ -285,11 +300,12 @@ struct Setup: Codable, Equatable, Sendable {
               let all = base.dictionary else { return nil }
         var merged = Self.lay(saved, on: all)
         let decoder = JSONDecoder()
+        var decoded: Setup?
         for _ in 0..<128 {
             guard let data = try? JSONSerialization.data(withJSONObject: merged) else { return nil }
             do {
-                self = try decoder.decode(Setup.self, from: data)
-                return
+                decoded = try decoder.decode(Setup.self, from: data)
+                break
             } catch let err as DecodingError {
                 let path = Self.codingPath(of: err)
                 if !path.isEmpty, Self.revert(path: path, in: &merged, from: all) {
@@ -297,20 +313,62 @@ struct Setup: Codable, Equatable, Sendable {
                 }
                 // Some Foundation DecodingErrors (e.g. fractional/overflowing number for an Int)
                 // omit `codingPath`; fall back to applying each differing leaf individually.
-                if let recovered = Self.decodeValidLeaves(from: merged, over: all, decoder: decoder) {
-                    self = recovered
-                    return
-                }
-                return nil
+                break
             } catch {
                 return nil
             }
         }
-        if let recovered = Self.decodeValidLeaves(from: merged, over: all, decoder: decoder) {
-            self = recovered
-            return
+        guard let restored = decoded ?? Self.decodeValidLeaves(from: merged, over: all, decoder: decoder) else { return nil }
+        self = restored
+        clampRestoredNumbers()
+    }
+
+    /// Validate once, including the per-field decode fallback. Hardware-dependent controls
+    /// use broad limits here; the selected camera narrows them further after discovery.
+    fileprivate mutating func clampRestoredNumbers() {
+        func clamp(_ value: Double, _ range: ClosedRange<Double>) -> Double {
+            guard value.isFinite else { return range.lowerBound }
+            return min(range.upperBound, max(range.lowerBound, value))
         }
-        return nil
+        func shutterSpeed(_ speed: Double) -> Double { speed > 0 ? clamp(speed, 1...100_000) : 0 }
+
+        let cameras: [WritableKeyPath<Setup, Camera>] = [\.back, \.face, \.room]
+        for path in cameras {
+            var camera = self[keyPath: path]
+            camera.width = min(8192, max(720, camera.width))
+            camera.height = min(8192, max(720, camera.height))
+            camera.fps = clamp(camera.fps, 24...240)
+            camera.megabits = min(1000, max(0, camera.megabits))
+            if ![0, 1, 2, 3, 5, 6].contains(camera.stabilisation) { camera.stabilisation = 0 }
+            self[keyPath: path] = camera
+        }
+
+        shutter = shutterSpeed(shutter)
+        light.degrees = clamp(light.degrees, 0...360)
+        light.speed = shutterSpeed(light.speed)
+        light.iso = clamp(light.iso, 1...102_400)
+        light.evBias = clamp(light.evBias, -2...2)
+        light.kelvin = clamp(light.kelvin, 2500...9500)
+        light.tint = clamp(light.tint, -100...100)
+        light.aperture = clamp(light.aperture, 0...32)
+        light.distance = clamp(light.distance, 0...1)
+        if ![0, 50, 60].contains(light.mains) { light.mains = 0 }
+        sound.inputGain = sound.inputGain < 0 ? -1 : clamp(sound.inputGain, 0...1)
+        sound.volume = clamp(sound.volume, 0...1)
+        scan.keyframeMinSpacingM = clamp(scan.keyframeMinSpacingM, 0.02...10)
+        scan.keyframeMinAngleDeg = clamp(scan.keyframeMinAngleDeg, 1...180)
+        script.size = clamp(script.size, 18...56)
+        script.pace = clamp(script.pace, Double(ScriptProject.minWPM)...Double(ScriptProject.maxWPM))
+        elevator.seconds = clamp(elevator.seconds, 1...300)
+        elevator.brightness = clamp(elevator.brightness, 0...1)
+        screen.zebraThreshold = clamp(screen.zebraThreshold, 0.7...1)
+        screen.peakingSensitivity = clamp(screen.peakingSensitivity, 0.1...1)
+        screen.matteOpacity = clamp(screen.matteOpacity, 0...1)
+        screen.countdown = min(10, max(0, screen.countdown))
+        files.fragmentSeconds = clamp(files.fragmentSeconds, 0.5...2)
+        hdri.bracketStops = hdri.bracketStops.map { clamp($0, -10...10) }
+        hdri.resolutionWidth = min(4096, max(1024, hdri.resolutionWidth))
+        hdri.cleanPlateFrames = min(15, max(1, hdri.cleanPlateFrames))
     }
 
     private static func decodeValidLeaves(
@@ -552,6 +610,7 @@ final class Ways {
             s.script.on = d.bool(forKey: "prompter")
             s.elevator.on = d.bool(forKey: "elevator")
             s.elevator.seconds = d.object(forKey: "rideLength") as? Double ?? 15
+            s.clampRestoredNumbers()
         }
         chosen = ["Scan first": "scan", "Other camera": "other"][d.string(forKey: "mode") ?? ""] ?? "go"
         d.set(chosen, forKey: "way")
@@ -690,18 +749,22 @@ extension Setup.Camera {
         }
     }
     static func formatFPS(_ fps: Double) -> String {
-        if abs(fps - fps.rounded()) < 0.01 { return "\(Int(fps.rounded()))" }
+        guard SafeNumber.double(fps, in: SafeNumber.fpsRange) != nil else { return "—" }
+        if abs(fps - fps.rounded()) < 0.01, let rate = SafeNumber.int(fps) { return "\(rate)" }
         return String(format: "%.2f", fps)
     }
     var picture: String { "\(Self.size(width, height)) \(Self.formatFPS(fps))" }
     var rate: Int {
         if codec != .hevc {
-            return max(10, Int(codec.bits(width * height) * Double(width * height) * fps / 1_000_000))
+            let pixels = SafeNumber.multiply(width, height)
+            let mbps = codec.bits(pixels) * Double(pixels) * fps / 1_000_000
+            return max(10, SafeNumber.int(mbps.rounded(.towardZero)) ?? 0)
         }
         return megabits > 0 ? megabits : suits
     }
     var suits: Int {
-        let p = Double(max(1, width * height)) * max(1, fps) / 248_832_000.0
-        return max(10, Int((130.0 * (p > 1 ? pow(p, 0.62) : pow(p, 1.1)) / 10.0).rounded()) * 10)
+        let p = Double(max(1, SafeNumber.multiply(width, height))) * max(1, fps) / 248_832_000.0
+        let tens = SafeNumber.int(130.0 * (p > 1 ? pow(p, 0.62) : pow(p, 1.1)) / 10.0) ?? 0
+        return max(10, SafeNumber.multiply(tens, 10))
     }
 }

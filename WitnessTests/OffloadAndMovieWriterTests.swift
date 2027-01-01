@@ -14,11 +14,11 @@ struct OffloadAndMovieWriterTests {
         return u
     }
 
-    /// Sends a raw HTTP/1.1 request over TCP (no URLSession path normalization!) and reads until EOF.
-    private func rawHTTP(port: UInt16, request: String) async throws -> (status: Int, headers: [String: String], body: Data) {
-        let conn = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+    /// Sends a raw request over TCP (no URLSession path normalization!) and reads until EOF.
+    private func rawTCP(port: UInt16, request: String, host: NWEndpoint.Host = .ipv4(.loopback)) async throws -> Data {
+        let conn = NWConnection(host: host, port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
         let q = DispatchQueue(label: "test.http.\(UUID().uuidString)")
-        let raw: Data = try await withCheckedThrowingContinuation { cont in
+        return try await withCheckedThrowingContinuation { cont in
             let done = OSAllocatedUnfairLock(initialState: false)
             let finish: (Result<Data, Error>) -> Void = { r in
                 let first = done.withLock { d -> Bool in if d { return false }; d = true; return true }
@@ -55,6 +55,12 @@ struct OffloadAndMovieWriterTests {
             }
             conn.start(queue: q)
         }
+    }
+
+    private func rawHTTP(
+        port: UInt16, request: String, host: NWEndpoint.Host = .ipv4(.loopback)
+    ) async throws -> (status: Int, headers: [String: String], body: Data) {
+        let raw = try await rawTCP(port: port, request: request, host: host)
         let sep = Data("\r\n\r\n".utf8)
         let r = try #require(raw.range(of: sep), "Missing HTTP header terminator")
         let headStr = String(decoding: raw[..<r.lowerBound], as: UTF8.self)
@@ -70,6 +76,168 @@ struct OffloadAndMovieWriterTests {
             }
         }
         return (status, headers, body)
+    }
+
+    @Test("Offload accepts LAN hosts and same-origin HTTP requests, even with the PIN off")
+    func offloadRequestOrigins() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ScriptStore(documentsRoot: root)
+        let server = OffloadServer(rootsProvider: { [] }, scriptStore: store)
+        let state = try await server.start(requirePIN: false, advertiseBonjour: false)
+        defer { server.stop() }
+        let port = state.port
+        let ipv6 = "[\(IPv6Address.loopback)]"
+        let allowed = [
+            "Host: localhost", "Host: camera-1", "Host: camera.local.:\(port)", "Host: \(ipv6)",
+            "Host: \(IPv4Address.loopback):\(port)\r\nOrigin: http://\(IPv4Address.loopback):\(port)",
+            "Host: \(ipv6):\(port)\r\nOrigin: http://\(ipv6):\(port)",
+            "Host: Camera.local:\(port)\r\nOrigin: http://camera.local:\(port)",
+            "Host: camera.home.arpa", "Host: rig.camera.internal",
+            "Host: Camera.HOME.arpa.:\(port)\r\nOrigin: http://camera.home.arpa.:\(port)",
+            "Host: Camera.INTERNAL.:\(port)\r\nOrigin: http://camera.internal.:\(port)",
+            "Host: localhost:80\r\nOrigin: http://localhost",
+        ]
+        let denied = [
+            "Host: camera.example", "Host: camera.local.example:\(port)",
+            "Host: camera.lan", "Host: camera.LAN.:\(port)",
+            "Host: camera.home.arpa.example", "Host: camera.internal.example",
+            "Host: camera.nothome.arpa", "Host: camera.notinternal",
+            "Host: camera.example\r\nOrigin: http://camera.example",
+            "Host: \(IPv6Address.loopback)", "Host: [camera]", "Host: camera:65536",
+            "Host: camera.local\r\nOrigin: null", "Host: camera\r\nOrigin: http://other",
+            "Host: camera.local:8080\r\nOrigin: http://camera.local:8081",
+            "Host: camera.local:8080\r\nOrigin: http://camera.local",
+            "Host: camera.local\r\nOrigin: https://camera.local",
+            "Host: camera.local\r\nOrigin: http://camera.local/path",
+            "Host: localhost\r\nOrigin: http://other@localhost",
+            "Host: bad.example\r\nHost: localhost",
+            "Host: localhost\r\nOrigin: null\r\nOrigin: http://localhost",
+        ]
+        for (expected, cases) in [(200, allowed), (403, denied)] {
+            for (index, fields) in cases.enumerated() {
+                let response = try await rawHTTP(port: port, request: "GET /api/takes HTTP/1.1\r\n\(fields)\r\n\r\n")
+                #expect(response.status == expected, "Host/Origin case \(index)")
+                #expect(response.headers["access-control-allow-origin"] == nil)
+            }
+        }
+        let legacy = try await rawHTTP(port: port, request: "GET / HTTP/1.0\r\n\r\n")
+        #expect(legacy.status == 200)
+        let missing = try await rawHTTP(port: port, request: "HEAD / HTTP/1.1\r\n\r\n")
+        #expect(missing.status == 403 && missing.body.isEmpty)
+
+        // Withhold the promised bytes. A cross-site request must get its final response immediately.
+        let post = "POST /api/scripts HTTP/1.1\r\nHost: camera.local:\(port)\r\n"
+        let rejected = try await rawHTTP(port: port, request: post +
+            "Origin: http://other.local\r\nContent-Type: text/plain\r\nContent-Length: 32\r\n\r\n")
+        #expect(rejected.status == 403)
+        #expect(store.list().isEmpty)
+
+        let body = #"{"id":"intro","title":"Intro","body":"Read this."}"#
+        let saved = try await rawHTTP(port: port, request: post +
+            "Origin: http://camera.local:\(port)\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+        #expect(saved.status == 201)
+        let deletion = try await rawHTTP(port: port, request:
+            "DELETE /api/scripts/intro HTTP/1.1\r\nHost: camera.local:\(port)\r\nOrigin: null\r\n\r\n")
+        #expect(deletion.status == 403)
+        #expect(store.script(id: "intro")?.body == "Read this.")
+    }
+
+    @Test("Eight active connections fill only one peer's slots and closing one frees its slot")
+    func offloadPeerLimit() async throws {
+        let server = OffloadServer(rootsProvider: { [] })
+        let state = try await server.start(advertiseBonjour: false)
+        defer { server.stop() }
+        let port = try #require(NWEndpoint.Port(rawValue: state.port))
+        let idle = (0..<8).map { _ in NWConnection(host: .ipv4(.loopback), port: port, using: .tcp) }
+        defer { idle.forEach { $0.cancel() } }
+        func waitForConnections(_ count: Int) async throws {
+            for _ in 0..<300 {
+                if server.status.activeConnections == count { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(server.status.activeConnections == count)
+        }
+        for connection in idle {
+            connection.start(queue: .global())
+            connection.send(content: Data("GET / HTTP/1.1\r\n".utf8), completion: .idempotent)
+        }
+        try await waitForConnections(8)
+        let request = "GET /api/takes HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        do {
+            let ninth = try await rawTCP(port: state.port, request: request)
+            #expect(ninth.isEmpty)
+        } catch is NWError {
+            // Cancelling an incoming connection can produce a reset instead of a clean EOF.
+        }
+        #expect(server.status.activeConnections == 8)
+        let other = try await rawHTTP(port: state.port, request: request, host: .ipv6(.loopback))
+        #expect(other.status == 200)
+        idle[0].cancel()
+        try await waitForConnections(7)
+        let replacement = try await rawHTTP(port: state.port, request: request)
+        #expect(replacement.status == 200)
+    }
+
+    @Test("Same-PIN restart preserves failures and throttles uploads before 100 Continue")
+    func offloadUploadBackoff() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Freeze only the PIN clock so a pause between requests cannot expire the backoff.
+        let server = OffloadServer(rootsProvider: { [] }, scriptStore: ScriptStore(documentsRoot: root), pinClock: { 1_000 })
+        let state = try await server.start(requirePIN: true, advertiseBonjour: false)
+        defer { server.stop() }
+        let wrong = "GET /api/takes HTTP/1.1\r\nHost: localhost\r\nX-Witness-PIN: 000000\r\n\r\n"
+        for _ in 0..<2 {
+            let response = try await rawHTTP(port: state.port, request: wrong)
+            try #require(response.status == 401)
+        }
+        let forbidden = try await rawHTTP(port: state.port, request:
+            "GET /?pin=\(state.pin) HTTP/1.1\r\nHost: localhost\r\nOrigin: null\r\n\r\n")
+        #expect(forbidden.status == 403)
+        #expect(forbidden.headers["set-cookie"] == nil)
+        server.stop()
+        #expect(server.status.pin.isEmpty)
+        let resumed = try await server.start(requirePIN: true, pin: state.pin, advertiseBonjour: false)
+        try #require(resumed.pin == state.pin)
+        let third = try await rawHTTP(port: resumed.port, request: wrong)
+        try #require(third.status == 401)
+        let limited = try await rawHTTP(port: resumed.port, request:
+            "POST /api/scripts HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 128\r\nExpect: 100-continue\r\n\r\n")
+        #expect(limited.status == 429)
+        #expect(limited.headers["retry-after"] == "1")
+        #expect(limited.headers["cache-control"] == "no-store")
+    }
+
+    @Test("Resuming keeps the global lockout and rotates only generated PINs")
+    func offloadPINLockout() {
+        for fixed in [false, true] {
+            var session = OffloadServer.PINSession()
+            session.start(requirePIN: true, pin: fixed ? "424242" : nil)
+            let original = session.pin
+            // Space failures beyond each backoff, resuming just before the lockout.
+            for attempt in 1...30 {
+                if attempt == 30 { session.start(requirePIN: true, pin: original) }
+                let now = Double(attempt * 61)
+                #expect(session.retryAfterSeconds(for: "peer", now: now) == nil)
+                let warning = session.recordFailure(for: "peer", now: now)
+                #expect((warning != nil) == (attempt == 30))
+                if attempt == 3 {
+                    session.start(requirePIN: true, pin: original)
+                    #expect(session.retryAfterSeconds(for: "peer", now: now) == 1)
+                    #expect(session.retryAfterSeconds(for: "other", now: now) == nil)
+                }
+            }
+            let current = session.pin
+            #expect((current == original) == fixed)
+            // A stale snapshot from the background drain cannot restore a retired PIN.
+            session.start(requirePIN: true, pin: original)
+            #expect(session.pin == current)
+            session.start(requirePIN: true, pin: current)
+            let lockedAt = Double(30 * 61)
+            #expect(session.retryAfterSeconds(for: "other", now: lockedAt + 1) == 299)
+            #expect(session.retryAfterSeconds(for: "other", now: lockedAt + 300) == nil)
+        }
     }
 
     @Test("OffloadServer serves /api/takes, Range 206, valid ustar bundle.tar, blocks traversal/symlink, enforces PIN 401")
@@ -112,7 +280,8 @@ struct OffloadAndMovieWriterTests {
         #expect(range.body == payload.subdata(in: 100..<200))
 
         // 3b. Full multi-chunk 600 KB download (3 x 256 KB chunks)
-        let full = try await rawHTTP(port: st.port, request: "GET /api/takes/\(encodedID)/files/take/sample.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Witness-PIN: 424242\r\nConnection: close\r\n\r\n")
+        let authority = "camera.local:\(st.port)"
+        let full = try await rawHTTP(port: st.port, request: "GET /api/takes/\(encodedID)/files/take/sample.bin HTTP/1.1\r\nHost: \(authority)\r\nOrigin: http://\(authority)\r\nX-Witness-PIN: 424242\r\nConnection: close\r\n\r\n")
         #expect(full.status == 200)
         #expect(full.body == payload)
 

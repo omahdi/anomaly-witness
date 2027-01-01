@@ -164,6 +164,17 @@ final class SensorEngine: NSObject, @unchecked Sendable, CLLocationManagerDelega
 
         var onSunUpdate: (@Sendable (SunPositionInfo) -> Void)?
         var onAuthorizationChange: (@Sendable () -> Void)?
+
+        mutating func noteLocationAuthorization(_ status: CLAuthorizationStatus) {
+            locationAuthStatus = status
+            guard status != .authorizedWhenInUse && status != .authorizedAlways else { return }
+            // The last fix and its sun position must not outlive location permission.
+            latestLocation = nil
+            latestSun = nil
+            lastSunLocation = nil
+            lastSunHeadingDeg = nil
+            lastSunComputeHost = -1e9
+        }
     }
 
     private let meterHub: MeterHub
@@ -645,7 +656,8 @@ final class SensorEngine: NSObject, @unchecked Sendable, CLLocationManagerDelega
     }
 
     /// Appends one 1 Hz row to `sensors/telemetry.csv` (`WitnessCSV.telemetry`, 11 columns).
-    func logTelemetry(_ snap: TelemetrySnapshot, tHost: Double) {
+    @MainActor
+    func logTelemetry(_ snap: LiveTelemetry, tHost: Double) {
         guard tHost.isFinite else { return }
         guard let writer = lock.withLockUnchecked({ $0.activeWriters?.telemetry }) else { return }
         writer.appendRow([
@@ -708,7 +720,7 @@ final class SensorEngine: NSObject, @unchecked Sendable, CLLocationManagerDelega
         let status: CLAuthorizationStatus
         if Thread.isMainThread, let lm = locationManager {
             status = lm.authorizationStatus
-            lock.withLockUnchecked { $0.locationAuthStatus = status }
+            lock.withLockUnchecked { $0.noteLocationAuthorization(status) }
         } else {
             status = lock.withLockUnchecked { $0.locationAuthStatus }
         }
@@ -838,7 +850,7 @@ final class SensorEngine: NSObject, @unchecked Sendable, CLLocationManagerDelega
         lm.headingOrientation = Self.clDeviceOrientation(for: orientation)
         locationManager = lm
         let status = lm.authorizationStatus
-        lock.withLockUnchecked { $0.locationAuthStatus = status }
+        lock.withLockUnchecked { $0.noteLocationAuthorization(status) }
         return lm
     }
 
@@ -846,7 +858,7 @@ final class SensorEngine: NSObject, @unchecked Sendable, CLLocationManagerDelega
         let lm = configureLocationManagerOnMain()
         let status = lm.authorizationStatus
         let shouldRun = lock.withLockUnchecked { s -> Bool in
-            s.locationAuthStatus = status
+            s.noteLocationAuthorization(status)
             return s.isAwake || s.isRecording
         }
         guard shouldRun else {
@@ -878,7 +890,7 @@ final class SensorEngine: NSObject, @unchecked Sendable, CLLocationManagerDelega
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         let callback = lock.withLockUnchecked { s -> (@Sendable () -> Void)? in
-            s.locationAuthStatus = status
+            s.noteLocationAuthorization(status)
             return s.onAuthorizationChange
         }
         syncLocationUpdatesOnMain()

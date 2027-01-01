@@ -122,7 +122,7 @@ private enum DepthImageRenderer {
         guard !Task.isCancelled else { return nil }
         let w = frame.width
         let h = frame.height
-        guard w > 0, h > 0 else { return nil }
+        guard SafeNumber.pixelRange.contains(w), SafeNumber.pixelRange.contains(h) else { return nil }
         let count = w * h
         guard frame.metres.count >= count else { return nil }
 
@@ -297,7 +297,8 @@ struct InspectorDepthPane: View {
     @GestureState private var isDraggingProbe = false
 
     private var targetIndex: Int {
-        guard stream.frameCount > 0, currentTime.isFinite, duration.isFinite else { return 0 }
+        guard stream.frameCount > 0, SafeNumber.countRange.contains(stream.frameCount),
+              currentTime.isFinite, duration.isFinite else { return 0 }
         let fraction = min(max(currentTime / max(duration, 0.001), 0), 1)
         return Int((fraction * Double(stream.frameCount - 1)).rounded())
     }
@@ -934,8 +935,6 @@ enum InspectorPlaybackAudioSession {
 
     static func isCaptureActive(_ store: WitnessStore) -> Bool {
         store.phase.isActivelyRecording
-            || store.roomTone.phase == .countdown
-            || store.roomTone.phase == .recording
             || store.isRecordingWildTrack
             || store.irSnapshot.phase == .armed
             || store.irSnapshot.phase == .capturing
@@ -1093,7 +1092,7 @@ enum InspectorNames {
 // MARK: - Health in plain words
 
 /// Older recordings store engineering terms, so every problem is worded from its code instead.
-private enum PlainHealth {
+enum PlainHealth {
     static let good = "No problems found"
     /// The clean summary as stored in recordings.
     private static let storedGood = "Good take. No problems found."
@@ -1108,7 +1107,11 @@ private enum PlainHealth {
         let source = issue.stream.map(InspectorNames.stream) ?? "Second camera"
         switch issue.code {
         case "dropped_frames":
-            let counted = stats.first { $0.stream == issue.stream }.map { max(0, $0.droppedFrames - $0.thermalShed) }
+            let counted = stats.first { $0.stream == issue.stream }.flatMap { stat -> Int? in
+                guard SafeNumber.countRange.contains(stat.droppedFrames),
+                      SafeNumber.countRange.contains(stat.thermalShed) else { return nil }
+                return max(0, stat.droppedFrames - stat.thermalShed)
+            }
             guard let count = counted.flatMap({ $0 > 0 ? $0 : nil }) ?? firstNumber(in: issue.title) else {
                 return "\(source) missed some frames"
             }
@@ -1138,7 +1141,7 @@ private enum PlainHealth {
     }
 
     private static func firstNumber(in text: String) -> Int? {
-        text.split { !$0.isNumber }.first.flatMap { Int($0) }
+        text.split { !$0.isNumber }.first.flatMap { Int($0) }.flatMap { SafeNumber.int($0, in: SafeNumber.countRange) }
     }
 }
 
@@ -1146,7 +1149,7 @@ private enum PlainHealth {
 
 /// The eight things worth knowing about each camera, formatted for people. Everything else about a
 /// camera stays in its files.
-private struct CameraFacts: Identifiable {
+struct CameraFacts: Identifiable {
     struct Row: Identifiable {
         let label: String
         let value: String
@@ -1180,24 +1183,28 @@ private struct CameraFacts: Identifiable {
 
         add("Camera", raw["type"].map { Self.device($0, isFront: role == "face") })
 
-        let width = video?.width ?? number("width").map { Int($0) } ?? 0
-        let height = video?.height ?? number("height").map { Int($0) } ?? 0
-        add("Resolution", width > 0 && height > 0 ? "\(width) × \(height)" : nil)
+        let width = video?.width ?? number("width").flatMap { Int(exactly: $0.rounded(.towardZero)) } ?? 0
+        let height = video?.height ?? number("height").flatMap { Int(exactly: $0.rounded(.towardZero)) } ?? 0
+        if SafeNumber.pixelRange.contains(width), SafeNumber.pixelRange.contains(height) {
+            add("Resolution", "\(width) × \(height)")
+        }
 
         let rate = video.map(\.fps) ?? number("fps") ?? 0
-        add("Frame Rate", rate.isFinite && rate > 0 ? "\(Setup.Camera.formatFPS(rate)) fps" : nil)
+        add("Frame Rate", SafeNumber.fpsRange.contains(rate) ? "\(Setup.Camera.formatFPS(rate)) fps" : nil)
 
         let space = video?.colorSpace ?? raw["color_space"].flatMap(ColorDescriptor.Space.init(rawValue:))
         add("Color", space.map(InspectorNames.color))
 
-        add("Shutter", number("exposure").map { seconds in
-            seconds < 0.5 ? "1/\(Int((1 / seconds).rounded())) s" : String(format: "%.1f s", seconds)
+        add("Shutter", number("exposure").flatMap { seconds in
+            guard SafeNumber.secondsRange.contains(seconds) else { return nil }
+            if seconds >= 0.5 { return String(format: "%.1f s", seconds) }
+            return SafeNumber.int(1 / seconds, in: 1...100_000_000).map { "1/\($0) s" }
         })
-        add("ISO", number("iso").map { "\(Int($0.rounded()))" })
-        add("White Balance", number("kelvin").map { "\(Int($0.rounded())) K" })
+        add("ISO", number("iso").flatMap { SafeNumber.int($0, in: 1...10_000_000) }.map { "\($0)" })
+        add("White Balance", number("kelvin").flatMap { SafeNumber.int($0, in: 1...100_000) }.map { "\($0) K" })
 
         let lens = [
-            number("focal_length_35mm").map { "\(Int($0.rounded())) mm" },
+            number("focal_length_35mm").flatMap { SafeNumber.int($0, in: 1...65_536) }.map { "\($0) mm" },
             number("fstop").map { String(format: "ƒ/%.1f", $0) },
         ].compactMap { $0 }
         add("Lens", lens.isEmpty ? nil : lens.joined(separator: " · "))
@@ -1449,7 +1456,7 @@ struct InspectorInfoPane: View {
                 issueRow(
                     PlainHealth.title(issue, stats: detail?.streamStats ?? []),
                     severity: issue.severity,
-                    at: issue.atSeconds
+                    at: issue.atSeconds.flatMap { SafeNumber.double($0, in: SafeNumber.secondsRange) }
                 )
                 .accessibilityIdentifier("inspector.health.issue.\(index)")
             }
@@ -1524,7 +1531,7 @@ struct InspectorInfoPane: View {
         } else {
             Section {
                 LabeledContent("Recorded", value: bundle.date.formatted(date: .abbreviated, time: .shortened))
-                if bundle.durationSeconds > 0 {
+                if bundle.durationSeconds > 0, SafeNumber.secondsRange.contains(bundle.durationSeconds) {
                     LabeledContent("Length", value: Formatters.duration(bundle.durationSeconds))
                 }
             } header: {
@@ -1710,8 +1717,8 @@ struct InspectorTechnicalView: View {
                 ForEach(detail.calibrations) { lens in
                     row(
                         lens.displayName,
-                        lens.focalLength35mm.isFinite && lens.focalLength35mm > 0
-                            ? "\(Int(lens.focalLength35mm.rounded())) mm" : "\(lens.refWidth) × \(lens.refHeight)",
+                        SafeNumber.int(lens.focalLength35mm, in: 1...65_536).map { "\($0) mm" }
+                            ?? "\(lens.refWidth) × \(lens.refHeight)",
                         note: lensNote(lens)
                     )
                 }
@@ -2001,7 +2008,7 @@ struct InspectorTechnicalView: View {
             row("File", detail.bundle.name)
             row("Slate", detail.bundle.slateCode)
             row("Recorded", detail.bundle.date.formatted(date: .abbreviated, time: .shortened))
-            row("Length", detail.bundle.durationSeconds > 0
+            row("Length", detail.bundle.durationSeconds > 0 && SafeNumber.secondsRange.contains(detail.bundle.durationSeconds)
                 ? Formatters.duration(detail.bundle.durationSeconds, showTenths: true) : nil)
             row("Size", Formatters.bytes(detail.bundle.sizeBytes))
             row("Location", detail.bundle.isExternal ? "External drive" : "This iPhone")

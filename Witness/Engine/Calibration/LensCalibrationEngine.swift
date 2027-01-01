@@ -461,15 +461,19 @@ enum LensCalibrationEngine {
         var out: [LensCalibrationSummary] = []
         for key in keys {
             guard let card = dict[key] as? [String: Any],
-                  let fx = number(card["fx"]),
-                  let fy = number(card["fy"]),
+                  let fx = number(card["fx"]), (1...65_536).contains(fx),
+                  let fy = number(card["fy"]), (1...65_536).contains(fy),
                   let cx = number(card["cx"]),
                   let cy = number(card["cy"]) else {
                 continue
             }
-            let refArr = (card["reference"] as? [Any])?.compactMap(number) ?? []
-            let refW = refArr.count >= 1 ? max(0, Int(refArr[0].rounded())) : 0
-            let refH = refArr.count >= 2 ? max(0, Int(refArr[1].rounded())) : 0
+            var refW = 0, refH = 0
+            if let ref = card["reference"] as? [Any], ref.count >= 2 {
+                guard let w = number(ref[0]), let h = number(ref[1]),
+                      let width = SafeNumber.int(w, in: SafeNumber.pixelRange),
+                      let height = SafeNumber.int(h, in: SafeNumber.pixelRange) else { continue }
+                (refW, refH) = (width, height)
+            }
             let pixelMM = number(card["pixel_mm"]) ?? 0
 
             let lut = (card["distortion_table"] as? [Any])?.compactMap(number) ?? []
@@ -534,7 +538,7 @@ enum LensCalibrationEngine {
     }
 
     private static func displayName(for deviceTypeKey: String, focalLength35mm: Double) -> String {
-        let mm = focalLength35mm > 0 ? " (\(Int(focalLength35mm.rounded())) mm)" : ""
+        let mm = SafeNumber.int(focalLength35mm, in: 1...65_536).map { " (\($0) mm)" } ?? ""
         switch deviceTypeKey {
         case ultraWideKey: return "Ultra Wide\(mm)"
         case wideKey: return "Wide\(mm)"

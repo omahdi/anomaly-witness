@@ -456,7 +456,7 @@ final class FaceScanEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         // Use ARKit's displayTransform so front-camera rotation and mirroring match the actual
         // ARFaceTrackingConfiguration buffer (including pre-mirrored or square-sensor frames).
         let displayTransform: CGAffineTransform
-        if #available(iOS 27.0, *) {
+        if #available(iOS 27.0, *), ShippedAPI.viewRotationAngle {
             displayTransform = frame.displayTransform(
                 viewRotationAngle: CGFloat(backRot),
                 viewportSize: CGSize(width: 100, height: 100)

@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import CoreVideo
 import CoreMedia
 import CoreGraphics
@@ -65,11 +66,16 @@ enum HDRISubmode: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 enum AudioSubmode: String, Codable, CaseIterable, Identifiable, Sendable {
-    case roomTone = "roomtone", wild, ir, console
+    case wild, ir, console
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = AudioSubmode(rawValue: raw) ?? .wild
+    }
+
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .roomTone: "Room Tone"
         case .wild: "Wild Track"
         case .ir: "Clap IR"
         case .console: "Mics"
@@ -78,15 +84,14 @@ enum AudioSubmode: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 enum DoItAllStep: String, Codable, CaseIterable, Identifiable, Sendable {
-    case scan, hdri, take, cleanPlate, roomTone
+    case scan, hdri, take, cleanPlate
     var id: String { rawValue }
     var label: String {
         switch self {
         case .scan: "3D Scan"
-        case .hdri: "HDRI Probe"
+        case .hdri: "HDRI"
         case .take: "Take"
         case .cleanPlate: "Clean Plate"
-        case .roomTone: "Room Tone"
         }
     }
     var shortLabel: String {
@@ -95,7 +100,6 @@ enum DoItAllStep: String, Codable, CaseIterable, Identifiable, Sendable {
         case .hdri: "HDRI"
         case .take: "Take"
         case .cleanPlate: "Plate"
-        case .roomTone: "Tone"
         }
     }
     var instruction: String {
@@ -104,7 +108,6 @@ enum DoItAllStep: String, Codable, CaseIterable, Identifiable, Sendable {
         case .hdri: "Capture the lighting dome from the subject's spot."
         case .take: "Frame the shot and roll. Tap to drop VFX markers."
         case .cleanPlate: "Clear the frame and hold steady for a matched plate."
-        case .roomTone: "Stay quiet while recording the room's noise floor."
         }
     }
 }
@@ -120,6 +123,12 @@ struct DoItAllState: Equatable, Sendable {
 
     var current: DoItAllStep? { steps.indices.contains(currentIndex) ? steps[currentIndex] : nil }
     var isFinished: Bool { active && currentIndex >= steps.count }
+
+    func availableSteps(for gear: Gear) -> [DoItAllStep] {
+        let requested = steps.isEmpty ? DoItAllStep.allCases : steps
+        let available = requested.filter { $0 != .scan || gear.supports(.lidar) }
+        return available.isEmpty ? [.take] : available
+    }
 }
 
 /// Exclusive hardware camera/session owner (ARKit, AVCapture, ObjectCapture, RoomPlan never overlap).
@@ -207,7 +216,11 @@ enum HealthGrade: String, Codable, CaseIterable, Sendable {
 
 struct HealthIssue: Codable, Equatable, Identifiable, Sendable {
     enum Severity: String, Codable, Sendable { case info, warn, error }
-    var id: String { "\(code)_\(stream ?? "")_\(Int((atSeconds ?? 0) * 10))" }
+    var id: String {
+        let seconds = SafeNumber.double(atSeconds ?? 0, in: SafeNumber.secondsRange) ?? 0
+        let tenths = SafeNumber.int((seconds * 10).rounded(.towardZero)) ?? 0
+        return "\(code)_\(stream ?? "")_\(tenths)"
+    }
     var code: String
     var severity: Severity
     var title: String
@@ -285,7 +298,11 @@ struct StreamDropStats: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
-struct TelemetrySnapshot: Equatable, Sendable {
+/// A class, so views observe each field on its own. As a struct on the store, every write rebuilt every view that
+/// read any part of it, several times a second.
+@MainActor
+@Observable
+final class LiveTelemetry {
     var thermalLevel: Int = 0 // 0 nominal, 1 fair, 2 serious, 3 critical
     var pressureLevel: String = "nominal"
     var pressureFactors: [String] = []
@@ -294,6 +311,7 @@ struct TelemetrySnapshot: Equatable, Sendable {
     var freeBytes: Int64 = 128_000_000_000
     var totalBytes: Int64 = 512_000_000_000
     var remainingSeconds: Double = 3600
+    var isRemainingTimeKnown = false
     var writeSpeedMBps: Double = 0
     var estimatedMBps: Double = 24
     var bufferPressure: Double = 0 // 0...1
@@ -304,10 +322,11 @@ struct TelemetrySnapshot: Equatable, Sendable {
     var liveDropsByStream: [String: Int] = [:]
     var trackingState: Int = 2 // 0 unavailable, 1 limited, 2 normal
     var trackingReason: String = ""
-    var pitchDeg: Double = 0
-    var rollDeg: Double = 0
-    var yawDeg: Double = 0
-    var headingDeg: Double?
+    // Not observed: they change on every tick, and the level draws from `MeterHub`.
+    @ObservationIgnored var pitchDeg: Double = 0
+    @ObservationIgnored var rollDeg: Double = 0
+    @ObservationIgnored var yawDeg: Double = 0
+    @ObservationIgnored var headingDeg: Double?
     var cameraHeightM: Double?
     var exposureShifted: Bool = false
     var lensSmudged: Bool = false
@@ -371,7 +390,6 @@ struct PostTakeBanner: Equatable, Identifiable, Sendable {
     var health: TakeHealth
     var verdict: Verdict?
     var offerScanAfter: Bool = false
-    var offerRoomTone: Bool = false
     var expiresAt: Date = Date().addingTimeInterval(8)
     var scriptID: String? = nil
     var scriptTitle: String? = nil
@@ -462,7 +480,7 @@ struct SunPositionInfo: Codable, Equatable, Sendable {
     var trueHeadingDeg: Double?
 }
 
-// MARK: - Audio, Room Tone, Wild Track & IR
+// MARK: - Audio, Wild Track & IR
 
 enum AudioDistinctness: String, Codable, Sendable {
     case distinct
@@ -711,6 +729,9 @@ struct SurveyPoint: Codable, Equatable, Identifiable, Sendable {
 struct SurveySnapshot: Equatable, Sendable {
     var active = false
     var points: [SurveyPoint] = []
+    /// Room metres (Y up) to the upright picture, 0...1 from its top left, before dividing by w.
+    /// Nil when unknown.
+    var roomToPicture: simd_float4x4?
     var floorY: Float?
     var cameraHeightM: Double?
     var reticleDistanceM: Double?
@@ -997,7 +1018,7 @@ enum ExportFormat: String, CaseIterable, Identifiable, Sendable {
         case .colmap3DGS: "Photos and camera positions for COLMAP tools"
         case .hdriEXR: "Full-range 360° lighting"
         case .hdriHDR: "360° lighting for older apps"
-        case .audioStems: "Every microphone, room tone and room echo"
+        case .audioStems: "Every microphone, wild tracks and room echo"
         case .rawZip: "Every file from this recording"
         case .blenderZip: "Video, camera, 3D scan, lighting and sound"
         case .afterEffectsZip: "Video, camera and sound, with a setup script"
@@ -1134,7 +1155,7 @@ struct RecordingBundle: Identifiable, Equatable, Hashable, Sendable {
     var hasMesh: Bool
     var hasDepth: Bool
     var hasHDRI: Bool
-    var hasRoomTone: Bool
+    var hasRoomTone: Bool = false
     var hasIR: Bool
     var hasCleanPlate: Bool
     var hasSurvey: Bool
@@ -1151,6 +1172,11 @@ struct RecordingBundle: Identifiable, Equatable, Hashable, Sendable {
     var scriptID: String? = nil
     var scriptTitle: String? = nil
     var scriptTakeNumber: Int? = nil
+    /// Optional project membership and fallback name from the recording's `info.json`.
+    var projectID: String? = nil
+    var projectName: String? = nil
+    /// The scan supplied a lighting probe, but there is no stitched environment EXR.
+    var hasScanLighting: Bool = false
 }
 
 struct RecordingDetail: Equatable, Sendable {
@@ -1287,10 +1313,16 @@ struct LiveFrame: @unchecked Sendable {
 
 /// Lock-protected latest-frame mailbox connecting capture queues directly to Metal viewfinder (zero-copy).
 final class LiveFrameHub: @unchecked Sendable {
+    // Clearing a slot also clears the start time of its uninterrupted run of frames.
+    struct FeedSnapshot: Sendable {
+        let frame: LiveFrame
+        let firstArrival: DispatchTime
+    }
+
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private struct State {
-        var primary: LiveFrame?
-        var secondary: LiveFrame?
+        var primary: FeedSnapshot?
+        var secondary: FeedSnapshot?
         var primarySeq: UInt64 = 0
         var secondarySeq: UInt64 = 0
         var onPrimary: (() -> Void)?
@@ -1303,7 +1335,8 @@ final class LiveFrameHub: @unchecked Sendable {
         let mirrored = isMirrored ?? isFront
         let cb: (() -> Void)? = lock.withLockUnchecked { s in
             s.primarySeq &+= 1
-            s.primary = LiveFrame(pixelBuffer: pb, color: color, tHost: tHost, isFront: isFront, isMirrored: mirrored, sensorRotationDeg: sensorRotationDeg, depthBuffer: depth, confidenceBuffer: confidence, sequence: s.primarySeq)
+            let frame = LiveFrame(pixelBuffer: pb, color: color, tHost: tHost, isFront: isFront, isMirrored: mirrored, sensorRotationDeg: sensorRotationDeg, depthBuffer: depth, confidenceBuffer: confidence, sequence: s.primarySeq)
+            s.primary = FeedSnapshot(frame: frame, firstArrival: s.primary?.firstArrival ?? .now())
             return s.onPrimary
         }
         cb?()
@@ -1313,7 +1346,8 @@ final class LiveFrameHub: @unchecked Sendable {
         let mirrored = isMirrored ?? isFront
         let cb: (() -> Void)? = lock.withLockUnchecked { s in
             s.secondarySeq &+= 1
-            s.secondary = LiveFrame(pixelBuffer: pb, color: color, tHost: tHost, isFront: isFront, isMirrored: mirrored, sensorRotationDeg: sensorRotationDeg, depthBuffer: nil, confidenceBuffer: nil, sequence: s.secondarySeq)
+            let frame = LiveFrame(pixelBuffer: pb, color: color, tHost: tHost, isFront: isFront, isMirrored: mirrored, sensorRotationDeg: sensorRotationDeg, depthBuffer: nil, confidenceBuffer: nil, sequence: s.secondarySeq)
+            s.secondary = FeedSnapshot(frame: frame, firstArrival: s.secondary?.firstArrival ?? .now())
             return s.onSecondary
         }
         cb?()
@@ -1337,8 +1371,12 @@ final class LiveFrameHub: @unchecked Sendable {
         secondaryCB?()
     }
 
-    func latestPrimary() -> LiveFrame? { lock.withLockUnchecked { $0.primary } }
-    func latestSecondary() -> LiveFrame? { lock.withLockUnchecked { $0.secondary } }
+    func latestFeed(isSecondary: Bool) -> FeedSnapshot? {
+        lock.withLock { isSecondary ? $0.secondary : $0.primary }
+    }
+
+    func latestPrimary() -> LiveFrame? { latestFeed(isSecondary: false)?.frame }
+    func latestSecondary() -> LiveFrame? { latestFeed(isSecondary: true)?.frame }
 
     func setPrimaryListener(_ fn: (() -> Void)?) { lock.withLockUnchecked { $0.onPrimary = fn } }
     func setSecondaryListener(_ fn: (() -> Void)?) { lock.withLockUnchecked { $0.onSecondary = fn } }
@@ -1398,6 +1436,8 @@ struct LaunchOptions: Equatable, Sendable {
     var setupMode: AppSetupMode? // -setup companion|solo|scan
     var scriptID: String? // -script <id>
     var prompterWord: Int? // -word <n>
+    var cameraState: String? // -camerastate <state>, see WitnessApp.stageCameraState
+    var launchHold: Double? // -launchstate unknown|<seconds until everything is known>
 
     static func current(args: [String] = ProcessInfo.processInfo.arguments) -> LaunchOptions {
         var o = LaunchOptions()
@@ -1443,6 +1483,8 @@ struct LaunchOptions: Equatable, Sendable {
         o.gearPath = val("-gear")
         o.scriptID = val("-script")
         o.prompterWord = val("-word").flatMap(Int.init).map { max(0, $0) }
+        o.cameraState = val("-camerastate")?.lowercased()
+        o.launchHold = val("-launchstate").map { Double($0) ?? .infinity }
         #endif
         return o
     }
@@ -1535,7 +1577,7 @@ enum Formatters {
     }
 
     static func duration(_ seconds: Double, showTenths: Bool = false) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        guard SafeNumber.double(seconds, in: SafeNumber.secondsRange) != nil else { return "0:00" }
         let total = Int(seconds)
         let h = total / 3600
         let m = (total % 3600) / 60

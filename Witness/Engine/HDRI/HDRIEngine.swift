@@ -1737,7 +1737,7 @@ final class HDRIEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
                                 let rawISO = m.iso.isFinite ? Float(m.iso) : minISO
                                 let iso = min(max(rawISO, minISO), maxISO)
                                 var appliedWithAperture = false
-                                if #available(iOS 27.0, *),
+                                if #available(iOS 27.0, *), ShippedAPI.lensAperture,
                                    let ap = m.aperture, ap.isFinite, ap > 0,
                                    fmt.minLensAperture.isFinite, fmt.maxLensAperture.isFinite,
                                    fmt.maxLensAperture > fmt.minLensAperture {

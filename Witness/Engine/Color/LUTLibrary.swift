@@ -23,6 +23,22 @@ enum LUTLibraryError: LocalizedError, Equatable, Sendable {
 
 /// Thread-safe manager for user-imported 1D/3D `.cube` LUTs stored in `Documents/LUTs/`.
 final class LUTLibrary: @unchecked Sendable {
+    enum Source: Equatable, Sendable {
+        case builtIn(BuiltInLook)
+        case imported(String)
+        case missing
+    }
+
+    /// Resolve a stored identifier without consulting the (asynchronously refreshed) file list.
+    static func resolve(filename: String) -> Source {
+        if let look = BuiltInLook(filename: filename) { return .builtIn(look) }
+        // New imports replace ":" with "_". A file already in LUTs may keep a colon,
+        // but always has a .cube suffix, which no built-in identifier has.
+        guard filename.lowercased().hasSuffix(".cube"), !filename.contains("/"),
+              !filename.contains("\\"), !filename.contains("\0") else { return .missing }
+        return .imported(filename)
+    }
+
     static let maxFileBytes: Int64 = 64 * 1024 * 1024
     private static let maxCachedLUTs = 12
     private static let maxCachedBytes = 48 * 1024 * 1024
@@ -300,9 +316,7 @@ final class LUTLibrary: @unchecked Sendable {
 
         func processLine(_ bytes: Data) throws -> Bool {
             lineNo += 1
-            guard var text = String(data: bytes, encoding: .utf8) else {
-                throw CubeLUT.ParseError.invalidEncoding
-            }
+            var text = try CubeLUT.decodeText(bytes)
             if !sawFirstLine {
                 sawFirstLine = true
                 if text.hasPrefix("\u{FEFF}") {
@@ -424,7 +438,7 @@ final class LUTLibrary: @unchecked Sendable {
         guard dMin.x < dMax.x, dMin.y < dMax.y, dMin.z < dMax.z else {
             throw CubeLUT.ParseError.invalidDomain
         }
-        return (title, resolvedKind, size)
+        return (CubeLUT.excerpt(title[...]), resolvedKind, size)
     }
 
     private func resolveDestinationURL(

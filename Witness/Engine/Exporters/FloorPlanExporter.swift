@@ -31,6 +31,8 @@ enum FloorPlanExporter {
 
     // MARK: - Room scan
 
+    private static let extent = 10_000.0
+
     /// Seen from above: world X runs right and world Z runs down the page, so nothing is mirrored.
     static func plan(roomJSON url: URL) throws -> Plan {
         guard let root = SafeJSON.readDictionary(from: url) else { throw FloorPlanError.unreadable }
@@ -50,8 +52,9 @@ enum FloorPlanExporter {
         func positive(_ key: String) -> Double? {
             (summary?[key] as? NSNumber)?.doubleValue.takeIfPositive
         }
-        plan.areaM2 = positive("floor_area_m2")
-        plan.ceilingHeightM = positive("ceiling_height_m") ?? walls.map(\.height).max()?.takeIfPositive
+        plan.areaM2 = positive("floor_area_m2").flatMap { $0 <= 4 * extent * extent ? $0 : nil }
+        plan.ceilingHeightM = positive("ceiling_height_m").flatMap { $0 <= extent ? $0 : nil }
+            ?? walls.map(\.height).max()?.takeIfPositive
 
         if let longest = plan.walls.max(by: { $0.length < $1.length }) {
             plan.rotate(by: -levelAngle(longest.b - longest.a))
@@ -64,13 +67,17 @@ enum FloorPlanExporter {
         let width, height, depth: Double
 
         init?(_ json: [String: Any]) {
+            let extent = FloorPlanExporter.extent
             let size = Surface.numbers(json["dimensions"])
             let m = Surface.numbers(json["transform"])
-            guard size.count >= 3, m.count == 16, (size + m).allSatisfy(\.isFinite) else { return nil }
+            guard size.count >= 3, m.count == 16,
+                  size.prefix(3).allSatisfy({ (0...extent).contains($0) }),
+                  m.allSatisfy({ abs($0) <= extent }) else { return nil }
             (width, height, depth) = (size[0], size[1], size[2])
             right = Surface.unit(SIMD2(m[0], m[2]), fallback: SIMD2(1, 0))
             forward = Surface.unit(SIMD2(m[8], m[10]), fallback: SIMD2(-right.y, right.x))
             center = SIMD2(m[12], m[14])
+            guard outline.allSatisfy({ abs($0.x) <= extent && abs($0.y) <= extent }) else { return nil }
         }
 
         var segment: Plan.Segment { .init(a: center - right * (width / 2), b: center + right * (width / 2)) }
@@ -104,6 +111,10 @@ enum FloorPlanExporter {
 
     // MARK: - LiDAR slice
 
+    private static func inBounds(_ v: SIMD3<Float>) -> Bool {
+        abs(v.x) <= Float(extent) && abs(v.y) <= Float(extent) && abs(v.z) <= Float(extent)
+    }
+
     /// Cuts the mesh with a level plane. Gives the outline and overall size, not measured walls.
     static func slice(_ mesh: MeshData, heightM: Double = 1.2) -> Plan? {
         let vertices = mesh.vertices
@@ -117,9 +128,8 @@ enum FloorPlanExporter {
         for t in 0..<mesh.triangleCount {
             let corners = (0..<3).compactMap { k -> SIMD3<Double>? in
                 let i = Int(mesh.indices[t * 3 + k])
-                guard i < vertices.count else { return nil }
-                let v = SIMD3<Double>(vertices[i])
-                return v.x.isFinite && v.y.isFinite && v.z.isFinite ? v : nil
+                guard i < vertices.count, inBounds(vertices[i]) else { return nil }
+                return SIMD3<Double>(vertices[i])
             }
             guard corners.count == 3 else { continue }
             var ends: [SIMD2<Double>] = []
@@ -131,8 +141,12 @@ enum FloorPlanExporter {
             }
             guard ends.count == 2 else { continue }
             // Neighbouring triangles repeat the same edge; compare to the millimetre and keep one.
-            let mm = ends.map { [Int($0.x * 1000), Int($0.y * 1000)] }.sorted { $0.lexicographicallyPrecedes($1) }
-            guard mm[0] != mm[1] else { continue }
+            let mm = ends.compactMap { p -> [Int]? in
+                guard let x = Int(exactly: (p.x * 1000).rounded(.towardZero)),
+                      let y = Int(exactly: (p.y * 1000).rounded(.towardZero)) else { return nil }
+                return [x, y]
+            }.sorted { $0.lexicographicallyPrecedes($1) }
+            guard mm.count == 2, mm[0] != mm[1] else { continue }
             if seen.insert(mm[0] + mm[1]).inserted { plan.walls.append(.init(a: ends[0], b: ends[1])) }
         }
         guard !plan.walls.isEmpty else { return nil }
@@ -156,7 +170,7 @@ enum FloorPlanExporter {
             for t in 0..<mesh.triangleCount where mesh.faceClasses[t] == 2 {
                 for k in 0..<3 {
                     let i = Int(mesh.indices[t * 3 + k])
-                    if i < mesh.vertices.count, mesh.vertices[i].y.isFinite { heights.append(mesh.vertices[i].y) }
+                    if i < mesh.vertices.count, inBounds(mesh.vertices[i]) { heights.append(mesh.vertices[i].y) }
                 }
             }
         }
@@ -164,7 +178,7 @@ enum FloorPlanExporter {
             heights.sort()
             return Double(heights[heights.count / 2])
         }
-        heights = mesh.vertices.map(\.y).filter(\.isFinite).sorted()
+        heights = mesh.vertices.lazy.filter(inBounds).map(\.y).sorted()
         return heights.isEmpty ? nil : Double(heights[heights.count / 50])
     }
 
@@ -174,7 +188,7 @@ enum FloorPlanExporter {
 
     /// Feet and inches to the nearest 1/16, such as `8′ 8 7/16″`.
     static func imperial(_ metres: Double) -> String {
-        let total = Int((max(0, metres) / 0.0254 * 16).rounded())
+        guard metres.isFinite, let total = SafeNumber.int(max(0, metres) / 0.0254 * 16, in: SafeNumber.countRange) else { return "" }
         let feet = total / 192, inches = total % 192 / 16
         var top = total % 16, bottom = 16
         while top > 0, top % 2 == 0 { top /= 2; bottom /= 2 }
@@ -378,7 +392,7 @@ enum FloorPlanExporter {
     }
 
     private static func header(_ plan: Plan, title: String, size: SIMD2<Double>, on page: inout Page) {
-        var name = title.isEmpty ? "Floor plan" : title
+        var name = title.isEmpty ? "Floor plan" : String(title.prefix(512))
         if plan.isSlice, !name.localizedCaseInsensitiveContains("LiDAR slice") { name += " · LiDAR slice" }
         var heading = Label(string: name, at: CGPoint(x: margin, y: margin + 14), size: 18, color: Ink.text, isBold: true)
         let room = page.size.width - margin * 2
@@ -422,8 +436,9 @@ enum FloorPlanExporter {
         for (offset, text) in [(0, "0"), (half, plain(length / 2)), (half * 2, "\(plain(length)) m")] {
             page.marks.append(.text(Label(string: text, at: CGPoint(x: margin + offset, y: y - 4), size: 8, color: Ink.quiet, anchor: offset == 0 ? .start : .middle)))
         }
+        guard let ratio = SafeNumber.int(ratio, in: 1...1_000_000) else { return }
         page.marks.append(.text(Label(
-            string: "1:\(Int(ratio)) printed at 100% on US Letter",
+            string: "1:\(ratio) printed at 100% on US Letter",
             at: CGPoint(x: right, y: y + 4), size: 8, color: Ink.quiet, anchor: .end
         )))
     }
@@ -474,20 +489,22 @@ enum FloorPlanExporter {
     private static let labelSize: CGFloat = 7.5
 
     private static func wallDimensions(_ plan: Plan, place: (SIMD2<Double>) -> CGPoint, thickness: CGFloat, on page: inout Page) {
+        // Bound both sides of the placement checks. Stable sorting keeps scan order for ties.
+        let walls = Array(plan.walls.sorted { $0.length > $1.length }.prefix(1_024))
         func box(_ a: CGPoint, _ b: CGPoint, half: Double, minLength: Double = 0) -> Box {
             let p = SIMD2(Double(a.x), Double(a.y)), q = SIMD2(Double(b.x), Double(b.y))
             let length = max(simd_distance(p, q), 1e-6)
             return Box(center: (p + q) / 2, axis: (q - p) / length, half: SIMD2(max(length, minLength) / 2, half))
         }
-        let wallBoxes = plan.walls.map { box(place($0.a), place($0.b), half: thickness / 2) }
+        let wallBoxes = walls.map { box(place($0.a), place($0.b), half: thickness / 2) }
         var taken: [Box] = []
         let bounds = CGRect(origin: .zero, size: page.size).insetBy(dx: 14, dy: 14)
 
-        for wall in plan.walls.sorted(by: { $0.length > $1.length }) where wall.length >= 0.2 {
+        for wall in walls where wall.length >= 0.2 {
             let a = place(wall.a), b = place(wall.b)
             let direction = (wall.b - wall.a) / wall.length
             var normal = SIMD2(-direction.y, direction.x)
-            if crossings(from: wall, toward: normal, in: plan.walls) > crossings(from: wall, toward: -normal, in: plan.walls) { normal = -normal }
+            if crossings(from: wall, toward: normal, in: walls) > crossings(from: wall, toward: -normal, in: walls) { normal = -normal }
 
             let texts = [metric(wall.length), imperial(wall.length)]
             let textWidth = Double(texts.map { Label(string: $0, at: .zero, size: labelSize, color: Ink.text).width }.max() ?? 0) + 6

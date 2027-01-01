@@ -4,7 +4,7 @@ import AVFoundation
 import CoreMedia
 @testable import Witness
 
-@Suite("Audio: PCM, WAV, BS.1770-4 LUFS, RoomTone, IR & Chirp")
+@Suite("Audio: PCM, WAV, BS.1770-4 LUFS, IR & Chirp")
 struct AudioTests {
     private func makeTempDir() throws -> URL {
         let u = FileManager.default.temporaryDirectory.appending(path: "witness-audio-\(UUID().uuidString)")
@@ -159,17 +159,6 @@ struct AudioTests {
         dist.configure(channels: [.init(id: "front", label: "F", role: "F"), .init(id: "back", label: "B", role: "B")], sampleRate: sr, bitDepth: 24, strategy: "foa")
         dist.process(planar: [Array(sine.prefix(9600)), other], tHost: 10.0)
         #expect(dist.snapshot(at: 10.2).distinctness == .distinct)
-    }
-
-    @Test("RoomToneAnalyzer measures noise floor and detects > +8 dB spike")
-    func roomToneAnalyzer() {
-        let pcm = StudioSceneRenderer.makeRoomTone(sampleRate: 48_000, duration: 3.0, spikeAtS: 1.8, seed: 77)
-        let a = RoomToneAnalyzer(sampleRate: 48_000, targetSeconds: 3.0)
-        a.process(pcm)
-        let snap = a.snapshot(phase: .done)
-        #expect(snap.noiseFloorDBFS < -40 && snap.noiseFloorDBFS > -80)
-        #expect(!snap.spikes.isEmpty)
-        #expect(abs(snap.spikes[0].atSeconds - 1.8) < 0.25)
     }
 
     @Test("IRAnalyzer estimates 0.6 s RT60 within ±0.08 s and rejects low SNR (< 25 dB)")

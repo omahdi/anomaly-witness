@@ -52,11 +52,6 @@ final class SimulatorEngine {
     private var objectDir: URL?
     private var roomPlanTask: Task<Void, Never>?
     private var roomPlanDir: URL?
-    private var roomToneTask: Task<Void, Never>?
-    private var roomToneTargetS: Double = 15
-    private var roomToneDir: URL?
-    private var roomToneBundleName: String?
-    private var roomToneDiscard = false
     private var wildTask: Task<Void, Never>?
     private var wildStartHost: Double = 0
     private var wildDir: URL?
@@ -74,7 +69,6 @@ final class SimulatorEngine {
     private var simAWBManualLock = false
 
     var onScanCovered: (() -> Void)?
-    var onRoomToneFinished: ((RoomToneSnapshot, URL?) -> Void)?
     var onWildTrackFinished: ((WildTrackInfo, URL?) -> Void)?
     var onIRFinished: ((IRSnapshot, URL?) -> Void)?
     var onObjectCaptureFinished: ((URL?) -> Void)?
@@ -142,19 +136,19 @@ final class SimulatorEngine {
     }
 
     func updateSecondaryFeedFlag() {
-        let s = store.effectiveSetup()
+        let s = store.previzActive ? PrevizState.trackedSetup(store.setup, gear: store.gear) : store.effectiveSetup()
         let second = s.second(front: store.effectiveIsFront(for: s))
         store.hasSecondaryFeed = s[keyPath: second].on
             && (store.mode == .take || store.mode == .dual || store.mode == .doItAll)
-        let cam = store.activeCamera
+        let cam = store.previzActive ? s.back : store.activeCamera
         if cam.width > 0, cam.height > 0 {
             store.activePreviewAspect = CGFloat(cam.width) / CGFloat(cam.height)
         }
     }
 
     func updateReading() {
-        let s = store.setup
-        let cam = store.activeCamera
+        let s = store.previzActive ? PrevizState.trackedSetup(store.setup, gear: store.gear) : store.setup
+        let cam = store.previzActive ? s.back : store.activeCamera
         let isFront = !s.beside && store.isFront
         let lens = store.gear.lens(front: isFront, cam.lens)
         let role = s.beside ? "room" : (isFront ? "face" : "back")
@@ -388,7 +382,7 @@ final class SimulatorEngine {
     func startTake(bundleURL: URL, takeDir: URL, audioDir: URL, setup: Setup, isFront: Bool) async throws {
         let session = try SimTakeSession(
             bundleURL: bundleURL, takeDir: takeDir, audioDir: audioDir,
-            setup: setup, isFront: isFront,
+            setup: setup, isFront: isFront, previz: store.previzActive,
             orientation: store.interfaceOrientation, clockSync: clockSync
         )
         takeSession = session
@@ -790,71 +784,7 @@ final class SimulatorEngine {
         return img
     }
 
-    // MARK: - Simulated Room Tone, Wild Track & IR
-
-    func startRoomTone(seconds: Int, audioDir: URL, bundleName: String) {
-        roomToneTask?.cancel()
-        roomToneTargetS = Double(max(3, seconds))
-        roomToneDir = audioDir
-        roomToneBundleName = bundleName
-        roomToneDiscard = false
-        let analyzer = RoomToneAnalyzer(sampleRate: 48_000, targetSeconds: roomToneTargetS)
-        store.roomTone = RoomToneSnapshot(phase: .countdown, countdownRemaining: 3, targetSeconds: roomToneTargetS, attachedBundleName: bundleName)
-
-        roomToneTask = Task { @MainActor [weak self] in
-            for c in [3, 2, 1] {
-                guard let self, !Task.isCancelled else { return }
-                self.store.roomTone.countdownRemaining = c
-                try? await Task.sleep(for: .milliseconds(350))
-            }
-            guard let self, !Task.isCancelled else { return }
-            var allSamples: [Float] = []
-            var elapsed = 0.0
-            var seed: UInt64 = 700
-            while !Task.isCancelled && elapsed < self.roomToneTargetS {
-                seed += 1
-                let chunk = StudioSceneRenderer.makeRoomTone(sampleRate: 48_000, duration: 0.1, spikeAtS: nil, seed: seed)
-                allSamples.append(contentsOf: chunk)
-                analyzer.process(chunk)
-                elapsed += 0.1
-                var snap = analyzer.snapshot(phase: .recording)
-                snap.targetSeconds = self.roomToneTargetS
-                snap.attachedBundleName = bundleName
-                self.store.roomTone = snap
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            guard !Task.isCancelled else { return }
-            guard !self.roomToneDiscard, !allSamples.isEmpty else {
-                self.store.roomTone = RoomToneSnapshot(phase: .idle)
-                return
-            }
-            try? FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
-            let wavURL = audioDir.appending(path: "room_tone.wav")
-            try? StreamingWAVWriter.writeWAV(url: wavURL, planar: [allSamples], sampleRate: 48_000, bitDepth: 24)
-            var done = analyzer.snapshot(phase: .done)
-            done.savedPath = "audio/room_tone.wav"
-            done.attachedBundleName = bundleName
-            try? SafeJSON.writeEncodable(done, to: audioDir.appending(path: "room_tone.json"))
-            self.store.roomTone = done
-            self.onRoomToneFinished?(done, audioDir.deletingLastPathComponent())
-        }
-    }
-
-    func extendRoomTone(by seconds: Int) {
-        roomToneTargetS += Double(max(1, seconds))
-        store.roomTone.targetSeconds = roomToneTargetS
-    }
-
-    func stopRoomTone(discard: Bool) {
-        roomToneDiscard = discard
-        if discard {
-            roomToneTask?.cancel()
-            roomToneTask = nil
-            store.roomTone = RoomToneSnapshot(phase: .idle)
-        } else {
-            roomToneTargetS = 0 // ends loop cleanly and saves what was captured
-        }
-    }
+    // MARK: - Simulated Wild Track & IR
 
     func startWildTrack(tag: String, note: String, audioDir: URL) {
         wildDir = audioDir
@@ -926,8 +856,23 @@ final class SimulatorEngine {
 
     // MARK: - Interactive Survey
 
+    /// Matches the simulator's still: 1.48 m high, tilted 6.1° down, with the demo origin marker on the floor.
+    private static let surveyRoomToPicture: simd_float4x4 = {
+        let position = SIMD3<Float>(-0.159, 1.48, 3.948)
+        let tilt: Float = 6.1 * .pi / 180
+        let focal = SIMD2<Float>(1.369, 0.77)
+        let up = SIMD3<Float>(0, cos(tilt), -sin(tilt))
+        let ahead = SIMD3<Float>(0, -sin(tilt), -cos(tilt))
+        func row(_ v: SIMD3<Float>) -> SIMD4<Float> { SIMD4(v, -dot(v, position)) }
+        let depth = row(ahead)
+        let x = focal.x * row(SIMD3(1, 0, 0)) + 0.5 * depth
+        let y = -focal.y * row(up) + 0.5 * depth
+        return simd_float4x4(rows: [x, y, .zero, depth])
+    }()
+
     func setSurveyActive(_ active: Bool) {
         store.survey.active = active
+        store.survey.roomToPicture = active ? Self.surveyRoomToPicture : nil
         guard active else { return }
         if store.survey.points.isEmpty {
             let now = ClockSync.hostTimeNow()
@@ -1016,6 +961,7 @@ private final class SimTakeSession: @unchecked Sendable {
     private let auxWriter: MovieWriter?
     private let framesCSV: AsyncTableWriter
     private let framesV2CSV: AsyncTableWriter
+    private let pathCSV: AsyncTableWriter?
     private let attCSV: AsyncTableWriter
     private let imuCSV: AsyncTableWriter
     private let tracker: DropTracker
@@ -1034,7 +980,7 @@ private final class SimTakeSession: @unchecked Sendable {
 
     init(
         bundleURL: URL, takeDir: URL, audioDir: URL,
-        setup: Setup, isFront: Bool,
+        setup: Setup, isFront: Bool, previz: Bool,
         orientation: UIInterfaceOrientation, clockSync: ClockSync
     ) throws {
         self.bundleURL = bundleURL; self.takeDir = takeDir; self.audioDir = audioDir
@@ -1082,6 +1028,7 @@ private final class SimTakeSession: @unchecked Sendable {
 
         self.framesCSV = try AsyncTableWriter(url: takeDir.appending(path: "frames.csv"), header: WitnessCSV.frames)
         self.framesV2CSV = try AsyncTableWriter(url: takeDir.appending(path: "frames_v2.csv"), header: WitnessCSV.framesV2)
+        self.pathCSV = previz ? try AsyncTableWriter(url: takeDir.appending(path: "path.csv"), header: WitnessCSV.path) : nil
         self.attCSV = try AsyncTableWriter(url: bundleURL.appending(path: "attitude.csv"), header: WitnessCSV.attitude, append: true)
         self.imuCSV = try AsyncTableWriter(url: bundleURL.appending(path: "imu.csv"), header: WitnessCSV.imu, append: true)
         self.tracker = DropTracker(csvURL: takeDir.appending(path: "drops.csv"))
@@ -1155,6 +1102,17 @@ private final class SimTakeSession: @unchecked Sendable {
     private func writeRow(role: String, wi: Int, seq: Int, t: Double) {
         let exp = setup.light.seconds(fps)
         let fx = Double(w) * 0.75
+        if let pathCSV, role == mainRole {
+            // The simulated floor is y=0. Match the plate's drift at roughly three metres.
+            let phase = Double(frameIndex - 1) * 0.08
+            let x = -sin(phase * 1.1) * 0.018 * Double(w) * 3 / fx
+            let y = 1.48 - cos(phase * 0.8) * 0.014 * Double(h) * 3 / fx
+            pathCSV.appendRow([
+                "\(wi)", WitnessCSV.fmt(t), "1", "0", "0", "0", "0", "0.939693", "-0.342020", "0",
+                "0", "0.342020", "0.939693", "0", WitnessCSV.fmt(x), WitnessCSV.fmt(y), "2.1", "1",
+                "\(fx)", "\(fx)", "\(w / 2)", "\(h / 2)", WitnessCSV.fmt(exp), "0", "2", "1080", "5200", "200",
+            ])
+        }
         let tc = clockSync.formattedTimecode(atHost: t, fps: fps)
         framesCSV.appendRow([role, "\(wi)", WitnessCSV.fmt(t), WitnessCSV.fmt(exp), "200", "0.64", WitnessCSV.fmt(fx, decimals: 2), WitnessCSV.fmt(fx, decimals: 2), "\(w / 2)", "\(h / 2)", "200.0", "1.92", "1.00", "1.61"])
         framesV2CSV.appendRow([role, "\(wi)", "\(seq)", WitnessCSV.fmt(t), WitnessCSV.fmt(t), "\(Int64(t * 1_000_000))", "1000000", WitnessCSV.fmt(1.0 / fps), WitnessCSV.fmt(t + 0.002), WitnessCSV.fmt(exp), "200.0", "1.6", "0.64", "1.85", "lens_position_est", "1.92", "1.00", "1.61", "5200", "2", "0", WitnessCSV.fmt(fx, decimals: 2), WitnessCSV.fmt(fx, decimals: 2), "\(w / 2)", "\(h / 2)", "0", "1", "1", "1", "0", "", role == "face" ? "left_to_right" : "top_to_bottom", "1", colorSpace.rawValue, "tv", tc])
@@ -1174,6 +1132,7 @@ private final class SimTakeSession: @unchecked Sendable {
         if let auxWriter { _ = await auxWriter.finish() }
         await framesCSV.close()
         await framesV2CSV.close()
+        await pathCSV?.close()
         await attCSV.close()
         await imuCSV.close()
         await frontWAV?.close()

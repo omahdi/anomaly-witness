@@ -22,10 +22,19 @@ struct SetReport: Sendable {
         let lens = video.map { LensMapExporter.Lens(bundleURL: bundle.url, video: $0) }
         let slate = detail.slate
         // A blank sheet still holds default numbers. Only report it once someone filled in the camera or lens.
-        let acam = detail.acam.flatMap { sheet in
-            sheet.body.isEmpty && sheet.lensModel.isEmpty && bundle.mainKind != "other camera" ? nil : sheet
+        let acam = detail.acam.flatMap { sheet -> ACamMetadata? in
+            guard !sheet.body.isEmpty || !sheet.lensModel.isEmpty || bundle.mainKind == "other camera" else { return nil }
+            var camera = sheet
+            camera.focusDistanceM = distance(sheet.focusDistanceM) ?? 0
+            camera.cameraHeightM = distance(sheet.cameraHeightM)
+            camera.subjectDistanceM = distance(sheet.subjectDistanceM)
+            camera.tiltDeg = sheet.tiltDeg.flatMap { SafeNumber.double($0, in: -360...360) }
+            camera.rollDeg = sheet.rollDeg.flatMap { SafeNumber.double($0, in: -360...360) }
+            camera.shutterAngleDeg = SafeNumber.double(sheet.shutterAngleDeg, in: 0...360) ?? 0
+            camera.fps = SafeNumber.double(sheet.fps, in: SafeNumber.fpsRange) ?? 0
+            return camera
         }
-        let surveyHeight = detail.cameraHeightM.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let surveyHeight = distance(detail.cameraHeightM)
 
         var report = SetReport(
             title: [bundle.title, slate?.shortCode, bundle.slateCode].compactMap { $0 }.first { !$0.isEmpty }
@@ -75,7 +84,7 @@ struct SetReport: Sendable {
         add("Tint", use.tint.text { signed($0) })
         add("Focus", use.focus.text { trimmed($0, 2) + " m" })
         add("Locked", use.locks)
-        if video.width > 0, video.height > 0 {
+        if SafeNumber.pixelRange.contains(video.width), SafeNumber.pixelRange.contains(video.height), SafeNumber.fpsRange.contains(video.fps) {
             add("Picture", "\(video.width) × \(video.height), \(trimmed(video.fps, 3)) fps")
         }
         add("Format", "\(video.codec), \(colorName(video.colorSpace)), \(video.bitDepth)-bit")
@@ -275,7 +284,7 @@ struct SetReport: Sendable {
         if let video, let use, let lens {
             row["Tk Lens ID"] = lens.type.map(LensMapExporter.lensName)
             row["Tk Focal Length"] = focalLength(lens).map { trimmed($0, 1) }
-            row["Tk FPS"] = trimmed(video.fps, 3)
+            if SafeNumber.fpsRange.contains(video.fps) { row["Tk FPS"] = trimmed(video.fps, 3) }
             row["Tk Filter"] = slate?.filter
             row["ASA"] = use.iso.first.map { trimmed($0, 0) }
             row["Tk ISO"] = use.iso.text { trimmed($0, 0) }
@@ -283,7 +292,7 @@ struct SetReport: Sendable {
             row["Tk Color Temp"] = use.kelvin.text { trimmed($0, 0) + "K" }
             row["Tk Stop"] = use.aperture.first.map { "f/" + trimmed($0, 2) }
             row["Tk Shutter"] = use.exposure.text(shutter)
-            if video.fps > 0 { row["Tk Shutter Angle"] = use.exposure.first.map { trimmed($0 * video.fps * 360, 1) } }
+            if SafeNumber.fpsRange.contains(video.fps) { row["Tk Shutter Angle"] = use.exposure.first.map { trimmed($0 * video.fps * 360, 1) } }
             row["Tk Lens Focus"] = use.focus.first.map(feetInches)
             row["Tk Lens Focus End"] = use.focus.last.map(feetInches)
             row["Tk Lens Height"] = surveyHeight.map(feetInches)
@@ -507,9 +516,14 @@ struct SetReport: Sendable {
         return seconds >= 0.4 ? trimmed(seconds, 1) + " s" : "1/" + trimmed(1 / seconds, 0) + " s"
     }
 
+    static func distance(_ metres: Double?) -> Double? {
+        guard let metres, metres > 0, metres <= 100_000 else { return nil }
+        return metres
+    }
+
     /// Plain feet and inches, such as `4' 10"`, for camera reports.
     static func feetInches(_ metres: Double) -> String {
-        let inches = Int((metres / 0.0254).rounded())
+        guard (0...100_000).contains(metres), let inches = SafeNumber.int(metres / 0.0254) else { return "" }
         return "\(inches / 12)' \(inches % 12)\""
     }
 
@@ -551,7 +565,7 @@ struct SetReport: Sendable {
                 iso.add(positive("iso_exact") ?? positive("iso"))
                 exposure.add(positive("exposure_s") ?? positive("exposure"))
                 aperture.add(positive("aperture"))
-                focus.add(positive("focus_dist_m"))
+                focus.add(SetReport.distance(row.number("focus_dist_m")))
                 kelvin.add(positive("cct_k"))
                 tint.add(row.number("tint"))
                 timecode = timecode ?? row.text("timecode")
@@ -564,13 +578,15 @@ struct SetReport: Sendable {
                 if row.number("af_locked") == 1 { focusLocked += 1 }
                 if row.number("awb_locked") == 1 { balanceLocked += 1 }
             }
+            timecode = PackFrameRate(video.fps).validTimecode(timecode)
             if frames > 0 {
                 let held = [("exposure", exposureLocked), ("focus", focusLocked), ("white balance", balanceLocked)]
                     .filter { $0.1 == frames }.map(\.0).joined(separator: ", ")
                 locks = held.isEmpty ? nil : held.prefix(1).uppercased() + held.dropFirst()
             }
             guard let start, let end else { return }
-            duration = end - start + (video.fps > 0 ? 1 / video.fps : 0)
+            let interval = SafeNumber.fpsRange.contains(video.fps) ? 1 / video.fps : 0
+            duration = SafeNumber.double(end - start + interval, in: SafeNumber.secondsRange)
 
             // Gravity's share along the screen axis is how far the camera points up or down.
             let direction: Double = video.id == "face" ? -1 : 1

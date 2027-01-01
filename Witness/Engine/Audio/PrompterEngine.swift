@@ -184,7 +184,11 @@ final class PrompterEngine: @unchecked Sendable {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        let saved = defaults.string(forKey: Self.scriptDefaultsKey) ?? ""
+        var saved = defaults.string(forKey: Self.scriptDefaultsKey) ?? ""
+        if saved.utf8.count > ScriptDocumentParser.maxFileBytes {
+            defaults.removeObject(forKey: Self.scriptDefaultsKey)
+            saved = ""
+        }
         let p = Self.parseScript(saved)
         self.parsed = p
         self._state = PrompterState(
@@ -572,11 +576,12 @@ final class PrompterEngine: @unchecked Sendable {
     // MARK: - Script Editing & Navigation
 
     func updateScript(_ script: String) {
+        guard script.utf8.count <= ScriptDocumentParser.maxFileBytes else { return }
         let now = ClockSync.hostTimeNow()
         let update: (PrompterState, UInt64)? = lock.withLock {
-            defaults.set(script, forKey: Self.scriptDefaultsKey)
             guard script != _state.script else { return nil }
             parsed = Self.parseScript(script)
+            defaults.set(script, forKey: Self.scriptDefaultsKey)
             _state.script = script
             _state.words = parsed.displayWords
             _state.beats = parsed.beats

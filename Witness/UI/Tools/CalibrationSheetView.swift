@@ -17,7 +17,6 @@ struct CalibrationSheetView: View {
     /// Measuring needs the cameras, so it waits for anything that is recording or scanning.
     private var isCameraBusy: Bool {
         if store.phase.isBusy || store.isRecordingWildTrack { return true }
-        if store.roomTone.phase == .countdown || store.roomTone.phase == .recording { return true }
         if [.armed, .capturing, .analyzing].contains(store.irSnapshot.phase) { return true }
         if [.detecting, .capturing, .passDone, .reconstructing].contains(store.objectCapture.stage) { return true }
         return [.scanning, .processing].contains(store.roomPlan.stage)

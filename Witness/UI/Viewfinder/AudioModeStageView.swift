@@ -1,14 +1,11 @@
 import Foundation
 import SwiftUI
 
-/// Room Tone, Wild Track and Room Echo. Shared by the Room Tone & Audio sheet and by the
-/// room tone step of Guided Set Capture.
+/// Wild Track and Room Echo recorders for the Sound sheet and audio mode.
 struct AudioModeStageView: View {
     let store: WitnessStore
     var router: WitnessRouter? = nil
     var attachTarget: RecordingBundle? = nil
-    var isEmbeddedInSheet: Bool = false
-    var submodeOverride: AudioSubmode? = nil
 
     @State private var localAttachToLast = false
     @State private var localWildNote = ""
@@ -17,9 +14,8 @@ struct AudioModeStageView: View {
     @FocusState private var isWildNoteFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private static let roomToneDurations = [10, 15, 30]
     private static let wildTags = ["Dialogue", "Foley", "Ambience", "SFX", "Note"]
-    private static let tabs: [AudioSubmode] = [.roomTone, .wild, .ir]
+    private static let tabs: [AudioSubmode] = [.wild, .ir]
 
     // MARK: - Derived State
 
@@ -41,29 +37,18 @@ struct AudioModeStageView: View {
         )
     }
 
-    /// Microphone settings are a page of their own, so `.console` never shows a recorder here.
+    /// Microphone settings have their own page. Show the wild track controls when returning from it.
     private var submode: AudioSubmode {
-        if let submodeOverride { return submodeOverride }
-        if isGuidedStep, store.doItAll.current == .roomTone { return .roomTone }
-        return store.audioSubmode == .console ? .roomTone : store.audioSubmode
-    }
-
-    private var isGuidedStep: Bool {
-        !isEmbeddedInSheet && store.mode == .doItAll && store.doItAll.active
+        store.audioSubmode == .console ? .wild : store.audioSubmode
     }
 
     private var explicitTarget: RecordingBundle? { attachTarget ?? store.appendTarget }
 
     private var effectiveTarget: RecordingBundle? {
-        if isGuidedStep { return nil }
-        return explicitTarget ?? (attachToLast.wrappedValue ? store.lastRecording : nil)
+        explicitTarget ?? (attachToLast.wrappedValue ? store.lastRecording : nil)
     }
 
     private var isMicDenied: Bool { store.permissions.microphone == .denied }
-
-    private var isRoomToneActive: Bool {
-        store.roomTone.phase == .countdown || store.roomTone.phase == .recording
-    }
 
     private var isIRBusy: Bool {
         switch store.irSnapshot.phase {
@@ -72,7 +57,7 @@ struct AudioModeStageView: View {
         }
     }
 
-    private var isBusy: Bool { isRoomToneActive || store.isRecordingWildTrack || isIRBusy }
+    private var isBusy: Bool { store.isRecordingWildTrack || isIRBusy }
 
     private var irMethod: IRSnapshot.Method {
         router?.selectedIRMethod ?? localIRMethod ?? store.irSnapshot.method
@@ -85,24 +70,22 @@ struct AudioModeStageView: View {
             if isMicDenied { micDeniedSection }
 
             switch submode {
-            case .roomTone, .console: roomToneSections
-            case .wild: wildTrackSections
+            case .wild, .console: wildTrackSections
             case .ir: roomEchoSections
             }
         }
         .witnessSheetForm()
         .scrollDismissesKeyboard(.interactively)
         .safeAreaBar(edge: .top) {
-            if submodeOverride == nil, !isGuidedStep { tabPicker }
+            tabPicker
         }
         .tint(WT.ink)
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: submode)
-        .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.roomTone.phase)
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.irSnapshot.phase)
         .animation(WT.motion(WT.quick, reduce: reduceMotion), value: store.isRecordingWildTrack)
         .onAppear {
             // An older session can still be on Mics, where the shutter would record a wild track.
-            if store.audioSubmode == .console, !isBusy { select(.roomTone) }
+            if store.audioSubmode == .console, !isBusy { select(.wild) }
         }
         .onChange(of: submode) { _, next in
             if next != .wild { isWildNoteFocused = false }
@@ -158,10 +141,7 @@ struct AudioModeStageView: View {
 
     @ViewBuilder
     private var attachRow: some View {
-        if isGuidedStep {
-            LabeledContent("Saves to", value: guidedTargetName)
-                .accessibilityIdentifier("audio.attach.do_it_all")
-        } else if let explicitTarget {
+        if let explicitTarget {
             LabeledContent("Saves to", value: name(of: explicitTarget))
                 .accessibilityIdentifier("audio.attach.explicit")
         } else if let last = store.lastRecording {
@@ -173,14 +153,6 @@ struct AudioModeStageView: View {
             .disabled(isBusy)
             .accessibilityIdentifier("audio.attach.toggle")
         }
-    }
-
-    private var guidedTargetName: String {
-        for candidate in [store.doItAll.bundleName, store.activeBundleName ?? ""] {
-            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
-        }
-        return "This set"
     }
 
     private var meterRow: some View {
@@ -242,151 +214,6 @@ struct AudioModeStageView: View {
         .tint(WT.tally)
         .accessibilityLabel(label)
         .accessibilityIdentifier(id)
-    }
-
-    // MARK: - Room Tone
-
-    @ViewBuilder
-    private var roomToneSections: some View {
-        let tone = store.roomTone
-        let status = roomToneStatus(tone)
-
-        Section {
-            VStack(spacing: 10) {
-                hero(
-                    Text(roomToneTime(tone)), id: "audio.roomtone.timer",
-                    status: status.text, color: status.color, statusID: "audio.roomtone.status"
-                )
-                if tone.phase == .recording {
-                    ProgressView(value: roomToneProgress(tone))
-                        .tint(WT.tally)
-                        .accessibilityHidden(true)
-                }
-            }
-            meterRow
-        }
-
-        actionSection(footer: tone.phase == .done ? savedText(path: tone.savedPath, bundle: tone.attachedBundleName) : nil) {
-            if isRoomToneActive {
-                stopButton("Stop and save room tone", id: "audio.roomtone.stop") {
-                    store.backend?.stopRoomTone(discard: false)
-                }
-                HStack(spacing: 10) {
-                    Button {
-                        WT.hapticLight()
-                        store.backend?.extendRoomTone(by: 10)
-                    } label: {
-                        Text("Add 10 Seconds").frame(maxWidth: .infinity)
-                    }
-                    .accessibilityIdentifier("audio.roomtone.extend")
-                    Button {
-                        WT.hapticLight()
-                        store.backend?.stopRoomTone(discard: true)
-                    } label: {
-                        Text("Discard").frame(maxWidth: .infinity)
-                    }
-                    .accessibilityIdentifier("audio.roomtone.discard")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-            } else {
-                Button {
-                    WT.hapticMedium()
-                    store.backend?.startRoomTone(seconds: store.setup.sound.roomToneSeconds, attachTo: effectiveTarget)
-                } label: {
-                    Text(tone.phase == .done ? "Record Again" : "Record Room Tone")
-                        .frame(maxWidth: .infinity)
-                }
-                .witnessProminent()
-                .disabled(isMicDenied || isBusy)
-                .accessibilityIdentifier(tone.phase == .done ? "audio.roomtone.retake" : "audio.roomtone.start")
-            }
-        }
-
-        Section {
-            Picker("Length", selection: Binding(
-                get: { store.setup.sound.roomToneSeconds },
-                set: { seconds in store.updateSetup { $0.sound.roomToneSeconds = seconds } }
-            )) {
-                ForEach(roomToneLengths, id: \.self) { Text("\($0) seconds").tag($0) }
-            }
-            .tint(.secondary)
-            .disabled(isRoomToneActive)
-            .accessibilityIdentifier("audio.roomtone.duration")
-            attachRow
-        }
-
-        Section {
-            DisclosureGroup("Details", isExpanded: $showsDetails) {
-                RoomToneTraceChart(snapshot: tone, height: 118)
-                    .padding(.vertical, 4)
-                levelRow("Background noise", tone.noiseFloorDBFS)
-                levelRow("Average level", tone.currentRMSDBFS)
-                levelRow("Peak", tone.peakDBFS)
-                valueRow("Loudness", WT.lufsString(tone.lufsM), unit: "LUFS")
-                levelRow("Low, under 200 Hz", tone.lowBandDB)
-                levelRow("Mid", tone.midBandDB)
-                levelRow("High, over 2.5 kHz", tone.highBandDB)
-                if tone.phase == .done, !tone.spikes.isEmpty {
-                    LabeledContent("Noises at", value: spikeTimes(tone.spikes))
-                        .monospacedDigit()
-                }
-                valueRow("Format", formatText)
-            }
-            .accessibilityIdentifier("audio.roomtone.details")
-        }
-    }
-
-    private var roomToneLengths: [Int] {
-        let current = store.setup.sound.roomToneSeconds
-        return Self.roomToneDurations.contains(current)
-            ? Self.roomToneDurations : (Self.roomToneDurations + [current]).sorted()
-    }
-
-    private func roomToneTime(_ tone: RoomToneSnapshot) -> String {
-        let chosen = Double(max(1, store.setup.sound.roomToneSeconds))
-        let target = tone.targetSeconds.isFinite && tone.targetSeconds > 0 ? tone.targetSeconds : chosen
-        switch tone.phase {
-        case .countdown:
-            return "\(max(1, tone.countdownRemaining))"
-        case .recording:
-            return "\(Formatters.duration(max(0, tone.elapsedSeconds))) / \(Formatters.duration(target))"
-        case .done:
-            return Formatters.duration(tone.elapsedSeconds > 0 ? tone.elapsedSeconds : target)
-        case .idle, .failed:
-            return Formatters.duration(chosen)
-        }
-    }
-
-    private func roomToneStatus(_ tone: RoomToneSnapshot) -> (text: String, color: Color?) {
-        let count = tone.spikes.count
-        let noises = count == 1 ? "1 noise heard" : "\(count) noises heard"
-        switch tone.phase {
-        case .idle:
-            return ("Ask everyone to stay still and quiet", nil)
-        case .countdown:
-            return ("Starting, stay quiet", nil)
-        case .recording:
-            return count == 0 ? ("Stay quiet", nil) : (noises, WT.warn)
-        case .done:
-            if tone.isClean { return ("Clean recording", WT.ok) }
-            return (count > 0 ? noises : "Recorded, but the room is noisy", WT.warn)
-        case .failed:
-            let message = tone.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return (message.isEmpty ? "Room tone didn’t record." : message, WT.tally)
-        }
-    }
-
-    private func roomToneProgress(_ tone: RoomToneSnapshot) -> Double {
-        let target = tone.targetSeconds.isFinite && tone.targetSeconds > 0
-            ? tone.targetSeconds : Double(max(1, store.setup.sound.roomToneSeconds))
-        guard tone.elapsedSeconds.isFinite else { return 0 }
-        return min(max(tone.elapsedSeconds / target, 0), 1)
-    }
-
-    private func spikeTimes(_ spikes: [RoomToneSpike]) -> String {
-        let shown = spikes.prefix(3).map { Formatters.duration(max(0, $0.atSeconds)) }.joined(separator: ", ")
-        return spikes.count > 3 ? "\(shown), and \(spikes.count - 3) more" : shown
     }
 
     // MARK: - Wild Track
@@ -632,7 +459,7 @@ struct MicrophoneSettingsPage: View {
                 .accessibilityIdentifier("audio.mic_mode")
             } footer: {
                 if route.activeMicMode == "voiceIsolation" {
-                    Text("Voice Isolation removes the sound of the room. Choose Standard for room tone.")
+                    Text("Choose Standard to capture background sounds.")
                 }
             }
 

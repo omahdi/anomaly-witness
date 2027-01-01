@@ -4,6 +4,146 @@ import Foundation
 
 @Suite("AsyncTableWriter, BoundedRingBuffer & SessionCoordinator")
 struct WritersAndCoordinatorTests {
+    @Test("Only changing capture mode drops the pending take")
+    func pendingAppendMode() {
+        for mode in CaptureMode.allCases {
+            #expect(WitnessStore.keepsAppendTarget(from: mode, to: mode))
+            if mode != .scan {
+                #expect(!WitnessStore.keepsAppendTarget(from: .scan, to: mode))
+                #expect(!WitnessStore.keepsAppendTarget(from: mode, to: .scan))
+            }
+        }
+        #expect(WitnessStore.keepsAppendTarget(from: .take, to: .dual))
+        #expect(WitnessStore.keepsAppendTarget(from: .dual, to: .take))
+        #expect(!WitnessStore.keepsAppendTarget(from: .hdri, to: .take))
+        #expect(!WitnessStore.keepsAppendTarget(from: .dual, to: .audio))
+    }
+
+    @Test("Only existing output from the same writer blocks an add, even for empty files")
+    func appendOutputConflicts() throws {
+        typealias Output = BundleLibrary.CaptureOutput
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "outputs-\(UUID().uuidString).witness")
+        defer { try? fm.removeItem(at: root) }
+        let cases: [(Output?, [String])] = [
+            (.video, ["take/back.mov", "take/face.mov", "take/room.mov"]),
+            (.mesh, ["scan/room.mov", "scan/path.csv", "scan/room.obj", "scan/room_depth.bin",
+                     "scan/room_colored.ply", "scan/keyframes/keyframes.json", "scan/face.csv"]),
+            (.face, ["scan/face/face.csv", "scan/face/neutral.obj", "scan/face/face_vertices.f32"]),
+            (nil, ["scan/roomplan/room.usdz", "scan/object/images/photo.heic", "audio/room_tone.wav",
+                   "audio/wild_01_wind.wav", "audio/ir_clap_01.wav", "hdri/env.exr", "take/room.obj"]),
+        ]
+        for (owner, paths) in cases {
+            for path in paths {
+                let url = root.appending(path: path)
+                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data().write(to: url)
+                for output in [Output.video, .mesh, .face] {
+                    let blocked = output.wouldOverwrite(in: root)
+                    #expect(blocked == (output == owner), "\(path)")
+                }
+                try fm.removeItem(at: url)
+            }
+        }
+    }
+
+    @Test("Scan cleanup selects only the current writer's new files and empty folder candidates")
+    func scanCleanupPaths() {
+        let mesh = BundleLibrary.CaptureOutput.mesh
+        let face = BundleLibrary.CaptureOutput.face
+        let prior: Set<String> = ["scan", "scan/roomplan/room.usdz", "scan/object/images/a.heic",
+                                  "scan/face/neutral.obj", "scan/keyframes", "scan/keyframes/frame_0042.jpg"]
+        let added: Set<String> = ["scan/path.csv", "scan/room.obj", "scan/keyframes/frame_0000.jpg"]
+        let after = prior.union(added).union(["scan/other.txt", "scan/face/face.csv", "scan/roomplan/room.json"])
+        #expect(Set(mesh.addedScanPaths(before: prior, after: after)) == added)
+        #expect(face.addedScanPaths(before: prior, after: after) == ["scan/face/face.csv"])
+        let fresh: Set<String> = ["scan", "scan/face", "scan/face/neutral.obj"]
+        #expect(face.addedScanPaths(before: [], after: fresh) == ["scan/face/neutral.obj", "scan/face", "scan"])
+        #expect(face.addedScanPaths(before: ["scan", "scan/face"], after: fresh) == ["scan/face/neutral.obj"])
+    }
+
+    #if targetEnvironment(simulator)
+    @Test("Post-take Scan disarms on Capture; a stale target still cannot replace the movie")
+    @MainActor
+    func postTakeScanTarget() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "target-\(UUID().uuidString).witness")
+        try fm.createDirectory(at: root.appending(path: "take"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let movie = root.appending(path: "take/back.mov")
+        try Data([5, 4, 3]).write(to: movie)
+        let target = try #require(BundleLibrary.readBundleSync(at: root))
+        let suite = "append-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = WitnessStore()
+        store.ways = Ways(defaults: defaults)
+        store.ways.select("go")
+        let backend = LiveWitnessBackend(store: store)
+        backend.startPostTakeScan(for: target)
+        #expect(store.mode == .scan && store.appendTarget == target)
+        store.isCalibrating = true
+        backend.startDoItAll()
+        #expect(store.statusToast == "Wait for lens calibration to finish")
+        #expect(store.mode == .scan && store.appendTarget == target && !store.doItAll.active)
+        store.isCalibrating = false
+        backend.selectScanSubmode(.face)
+        #expect(store.appendTarget == target)
+        backend.selectViewfinderMode(.capture)
+        #expect(store.mode == store.captureMode && store.appendTarget == nil)
+
+        store.appendTarget = target
+        backend.triggerPrimaryAction()
+        for _ in 0..<500 where store.phase == .preparing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.phase == .idle && store.statusToast == "Already saved in this take")
+        #expect(try Data(contentsOf: movie) == Data([5, 4, 3]))
+        #expect(!fm.fileExists(atPath: root.appending(path: "info.json").path))
+        #expect(!fm.fileExists(atPath: root.appending(path: "journal.jsonl").path))
+    }
+
+    @Test("Mesh cancellation preserves an earlier Room and Object when parts omits scan")
+    @MainActor
+    func cancelMeshAppend() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "room-\(UUID().uuidString).witness")
+        defer { try? fm.removeItem(at: root) }
+        let originals = ["scan/roomplan/room.usdz", "scan/object/images/photo.heic", "scan/local.txt"]
+        for path in originals {
+            let url = root.appending(path: path)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(path.utf8).write(to: url)
+        }
+        let info = root.appending(path: "info.json")
+        try Data(#"{"parts":[],"has_room_plan":true,"has_object_scan":true}"#.utf8).write(to: info)
+        let store = WitnessStore()
+        let backend = LiveWitnessBackend(store: store)
+        store.mode = .scan
+        store.appendTarget = try #require(BundleLibrary.readBundleSync(at: root))
+        backend.triggerPrimaryAction()
+        for _ in 0..<500 where store.phase == .preparing { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(store.phase == .scanning)
+        backend.cancelPendingAction()
+        for _ in 0..<500 where store.phase != .idle { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(store.phase == .idle)
+        for path in originals { #expect(try Data(contentsOf: root.appending(path: path)) == Data(path.utf8)) }
+        #expect(try Set(fm.contentsOfDirectory(atPath: root.appending(path: "scan").path)) == ["roomplan", "object", "local.txt"])
+        #expect(SafeJSON.readDictionary(from: info)?["has_room_plan"] as? Bool == true)
+
+        let path = root.appending(path: "scan/path.csv")
+        #expect(!BundleLibrary.CaptureOutput.mesh.wouldOverwrite(in: root))
+        try Data([42]).write(to: path)
+        let partial = try #require(BundleLibrary.readBundleSync(at: root))
+        #expect(!partial.hasMesh)
+        #expect(BundleLibrary.CaptureOutput.mesh.wouldOverwrite(in: partial.url))
+        let before = try Data(contentsOf: info)
+        backend.triggerPrimaryAction()
+        for _ in 0..<500 where store.phase == .preparing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.phase == .idle && store.statusToast == "Already saved in this take")
+        #expect(try Data(contentsOf: path) == Data([42]))
+        #expect(try Data(contentsOf: info) == before)
+    }
+    #endif
+
     @Test("BoundedRingBuffer FIFO, pressure, overflow policies, and concurrency")
     func ringBufferBehavior() async {
         let rb = BoundedRingBuffer<Int>(capacity: 4, policy: .dropNewest)

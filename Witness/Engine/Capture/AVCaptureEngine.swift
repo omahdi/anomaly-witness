@@ -77,6 +77,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         var fallbackNote: String?
         var leadRole: String
         var hasSecondaryFeed: Bool
+        var requestedDepth: CaptureDepth
         var hasFaceDepth: Bool
         var hasRoomDepth: Bool
         var previewAspect: CGFloat
@@ -92,6 +93,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         var isInterrupted: Bool = false
         var aeafLocked: Bool = false
         var awbLocked: Bool = false
+        /// The chosen setup was passed over because the phone is too hot or overloaded.
+        var steppedDownForPressure: Bool = false
     }
 
     struct TakeResult: @unchecked Sendable {
@@ -127,6 +130,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         let cameras: [Role: Setup.Camera]
         let lidar: Bool
         let depth: Bool
+        let stereoRole: Role?
         let soundSide: Setup.Sound.Side
         let soundBoth: Bool
         let soundStrategy: Setup.Sound.Strategy
@@ -134,7 +138,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         let bluetooth: Bool
         let smudgeDetection: Bool
 
-        init(_ s: Setup, front: Bool, hasLaser: Bool, hasTrueDepth: Bool) {
+        init(_ s: Setup, front: Bool, gear: Gear) {
             lead = s.beside ? .room : (front ? .face : .back)
             var cams: [Role: Setup.Camera] = [lead: s[keyPath: lead.keyPath]]
             if s.beside || !front {
@@ -148,8 +152,13 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             }
             cameras = cams
             let hasRearCamera = cams[.back] != nil || cams[.room] != nil
-            lidar = s.lidar && hasLaser && hasRearCamera
-            depth = s.depth && hasTrueDepth && cams[.face] != nil
+            lidar = s.lidar && gear.laser && hasRearCamera
+            depth = s.depth && gear.trueDepth && cams[.face] != nil
+            if s.stereoDepth, gear.supportsStereoDepth, !gear.laser {
+                stereoRole = cams[.back]?.lens == "wide" ? .back : (cams[.room]?.lens == "wide" ? .room : nil)
+            } else {
+                stereoRole = nil
+            }
             soundSide = s.sound.side
             soundBoth = s.sound.both
             soundStrategy = s.sound.strategy
@@ -176,6 +185,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 .map { "\($0.key.rawValue) \($0.value.lens) \($0.value.picture) \($0.value.colour.name)" }
                 .joined(separator: ", ")
             return camText + (lidar ? ", lidar" : "") + (depth ? ", face_depth" : "")
+                + (stereoRole != nil ? ", room_disparity" : "")
         }
     }
 
@@ -646,7 +656,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
     private struct Callbacks {
         var onReading: (@Sendable (CameraReading) -> Void)?
-        var onTrouble: (@Sendable (String) -> Void)?
+        var onTrouble: (@Sendable (CaptureTrouble) -> Void)?
         var onInterruptionEnded: (@Sendable () -> Void)?
         var onAudioSample: (@Sendable (CMSampleBuffer, Double) -> Void)?
         var onDrop: (@Sendable (DropEvent) -> Void)?
@@ -702,7 +712,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
     // Accessed exclusively on `sessionQueue` (and `deinit`).
     private var session: AVCaptureSession?
     private var audioInput: AVCaptureDeviceInput?
-    private var built: (want: Rig, real: Setup)?
+    private var built: (want: Rig, real: Setup, steppedDownForPressure: Bool)?
     private var builtAudioInputUID: String?
     private var builtAudioIsExternal = false
     private var isLastResortSession = false
@@ -719,7 +729,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
     private var foaDisabledInputExternal = false
     private var lastRequestedStrategy: Setup.Sound.Strategy = .auto
     private var runtimeErrorRetryCount = 0
-    private var runtimeErrorRetryScheduled = false
+    private var runtimeRecovery: (id: UUID, detail: String?)?
     private static let maxRuntimeErrorRetries = 3
 
     private static let cleanFaceISO: Double = 400.0
@@ -733,7 +743,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         get { callbackLock.withLockUnchecked { $0.onReading } }
         set { callbackLock.withLockUnchecked { $0.onReading = newValue } }
     }
-    var onTrouble: (@Sendable (String) -> Void)? {
+    var onTrouble: (@Sendable (CaptureTrouble) -> Void)? {
         get { callbackLock.withLockUnchecked { $0.onTrouble } }
         set { callbackLock.withLockUnchecked { $0.onTrouble = newValue } }
     }
@@ -978,10 +988,19 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         AppLogger.info("capture", "close done in \(totalMs) ms (drain=\(drainMs) ms)")
     }
 
+    /// Only the original picture gets a stereo attempt. Retry unchanged without it before Gear.easier.
+    static func initialCameraCandidates(_ setup: Setup, front: Bool, gear: Gear, skipStereo: Bool = false) -> [Setup] {
+        let standard = setup.with { $0.stereoDepth = false }
+        guard setup.stereoDepth, !skipStereo, Rig(setup, front: front, gear: gear).stereoRole != nil else {
+            return [standard]
+        }
+        return [setup, standard]
+    }
+
     /// Returns `true` when two `(setup, front)` pairs map to the exact same hardware `Rig`.
     static func isSameRig(_ a: Setup, frontA: Bool, _ b: Setup, frontB: Bool, gear: Gear) -> Bool {
-        Rig(a, front: frontA, hasLaser: gear.laser, hasTrueDepth: gear.trueDepth)
-            == Rig(b, front: frontB, hasLaser: gear.laser, hasTrueDepth: gear.trueDepth)
+        Rig(a, front: frontA, gear: gear)
+            == Rig(b, front: frontB, gear: gear)
     }
 
     /// Returns `true` if applying `(setup, front)` requires rebuilding the `AVCaptureSession` via `open(...)`.
@@ -990,8 +1009,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             ($0.gear, $0.isRunning, $0.setup, $0.front)
         }
         guard running else { return true }
-        let want = Rig(setup, front: front, hasLaser: gear.laser, hasTrueDepth: gear.trueDepth)
-        let have = Rig(curSetup, front: curFront, hasLaser: gear.laser, hasTrueDepth: gear.trueDepth)
+        let want = Rig(setup, front: front, gear: gear)
+        let have = Rig(curSetup, front: curFront, gear: gear)
         return want != have
     }
 
@@ -1047,7 +1066,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         let (setup, eff, front, gear, orientation, strategy) = stateLock.withLockUnchecked {
             ($0.setup, $0.effectiveSetup, $0.front, $0.gear, $0.orientation, $0.audio.strategy)
         }
-        let rig = Rig(eff, front: front, hasLaser: gear.laser, hasTrueDepth: gear.trueDepth)
+        let rig = Rig(eff, front: front, gear: gear)
         let sessionManagesAudio = session?.automaticallyConfiguresApplicationAudioSession == true
         if !sessionManagesAudio {
             AudioToolsEngine.configureAudioSession(
@@ -1239,7 +1258,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         }
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            guard #available(iOS 27.0, *) else { return }
+            guard #available(iOS 27.0, *), ShippedAPI.exposureSignals else { return }
             guard let device = self.stateLock.withLockUnchecked({ $0.eyes[$0.lead]?.device }),
                   device.supportedExposureSignals.contains(.flicker),
                   (try? device.lockForConfiguration()) != nil else { return }
@@ -1537,7 +1556,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         if let err = take.framesCSV.lastError { appendWriteError("frames.csv", err.localizedDescription) }
         if let err = take.framesV2CSV.lastError { appendWriteError("frames_v2.csv", err.localizedDescription) }
         if let err = take.faceDepth?.lastError { appendWriteError("face_depth", err.localizedDescription) }
-        if let err = take.roomDepth?.lastError { appendWriteError("room_depth", err.localizedDescription) }
+        if let room = take.roomDepth, let err = room.lastError { appendWriteError(room.name, err.localizedDescription) }
         if let err = take.foaWriter?.lastError { appendWriteError("foa_4ch.caf", err.localizedDescription) }
         if let err = take.frontWAV?.lastError { appendWriteError("front.wav", err.localizedDescription) }
         if let err = take.backWAV?.lastError { appendWriteError("back.wav", err.localizedDescription) }
@@ -1620,7 +1639,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             "room_frames": take.movies[.room]?.writtenFrames ?? 0,
             "face_frames": take.movies[.face]?.writtenFrames ?? 0,
             "face_depth_frames": take.faceDepth?.count ?? 0,
-            "room_depth_frames": take.roomDepth?.count ?? 0,
+            "room_depth_frames": take.roomDepth?.isStereoDisparity == true ? 0 : (take.roomDepth?.count ?? 0),
             "rotation_from": take.rotationSource,
             "main": mainKind,
             "microphones": microphonesField,
@@ -1639,6 +1658,9 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             "exposure_shifts": meta.shifts.compactMap { SafeJSON.dictionary(from: $0) },
         ]
 
+        if let room = take.roomDepth, room.isStereoDisparity {
+            info["room_disparity_frames"] = room.count
+        }
         if take.lead == .back {
             info["back_frames"] = mainMovie?.writtenFrames ?? 0
             info["path"] = "none"
@@ -1728,6 +1750,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         gear: Gear,
         orientation: UIInterfaceOrientation,
         preserveLocks: (aeaf: Bool, awb: Bool)? = nil,
+        skipStereo: Bool = false,
         isCancelled: @Sendable () -> Bool = { false }
     ) throws -> OpenResult {
         #if targetEnvironment(simulator)
@@ -1735,7 +1758,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         throw CaptureError.simulatorUnsupported
         #else
         if isCancelled() { throw CancellationError() }
-        let want = Rig(setup, front: front, hasLaser: gear.laser, hasTrueDepth: gear.trueDepth)
+        let want = Rig(setup, front: front, gear: gear)
         let micAuthorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         let preSig = micAuthorized ? Self.currentAudioInputSignature() : (uid: nil, isExternal: false)
 
@@ -1847,7 +1870,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         let hwSupportsFOA = micAuthorized && gear.supportsFOA
         let hwSupportsStereo = micAuthorized && gear.supportsStereoAudio
 
-        var candidates: [Setup] = [setup]
+        var candidates = Self.initialCameraCandidates(setup, front: front, gear: gear, skipStereo: skipStereo)
         var triedSetups: [Setup] = []
         var triedRigs: [Rig] = []
         var expandedEasier = false
@@ -1858,7 +1881,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             guard base.lidar else { return }
             var noLidar = base
             noLidar.lidar = false
-            let noLidarRig = Rig(noLidar, front: front, hasLaser: gear.laser, hasTrueDepth: gear.trueDepth)
+            let noLidarRig = Rig(noLidar, front: front, gear: gear)
             if !triedSetups.contains(noLidar), !triedRigs.contains(noLidarRig), !candidates.contains(noLidar) {
                 candidates.insert(noLidar, at: 0)
             }
@@ -1867,7 +1890,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         func expandEasierIfNeeded() {
             if candidates.isEmpty, !expandedEasier {
                 expandedEasier = true
-                candidates = gear.easier(setup, front: front).filter { !triedSetups.contains($0) }
+                candidates = gear.easier(setup.with { $0.stereoDepth = false }, front: front).filter { !triedSetups.contains($0) }
             }
         }
 
@@ -1883,7 +1906,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             }
             triedSetups.append(candidateSetup)
 
-            let rig = Rig(candidateSetup, front: front, hasLaser: gear.laser, hasTrueDepth: gear.trueDepth)
+            let rig = Rig(candidateSetup, front: front, gear: gear)
             if triedRigs.contains(rig) {
                 expandEasierIfNeeded()
                 continue
@@ -1909,7 +1932,16 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 : [.directional]
 
             var standaloneLiDARTouchedSession = false
-            audioLoop: for strategy in audioCandidates {
+            var strategies = audioCandidates.prefix(rig.stereoRole == nil ? audioCandidates.count : 1)
+            var canRetryStart = triedRigs.count == 1 && rig == want
+            audioLoop: while let strategy = strategies.popFirst() {
+                defer { canRetryStart = false }
+                func retryStartIfNeeded(_ transient: Bool) {
+                    guard canRetryStart, transient, !isCancelled() else { return }
+                    AppLogger.warn("capture", "retrying requested rig after transient start failure")
+                    Thread.sleep(forTimeInterval: 0.15)
+                    strategies.insert(strategy, at: strategies.startIndex)
+                }
                 if isCancelled() {
                     AppLogger.debug("capture", "open cancelled before building candidate (\(strategy.rawValue))")
                     throw CancellationError()
@@ -2012,10 +2044,11 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                     lastFailure = startResult.failure ?? "startRunning failed"
                     AppLogger.warn("capture", "candidate failed to start in \(startMs) ms (\(rig.summary), audio=\(strategy.rawValue)): \(lastFailure)")
                     if startResult.systemPressureBlocked {
-                        multiCamPressureBlocked = true
+                        multiCamPressureBlocked = rig.stereoRole == nil
                         break
                     }
                     if !startResult.retryOtherAudio { break }
+                    retryStartIfNeeded(startResult.retryStart)
                     continue
                 }
                 AppLogger.debug("capture", "startRunning done in \(startMs) ms (running=\(builtSession.isRunning))")
@@ -2064,6 +2097,9 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 if rig.depth, !effectiveCandidate.depth, !noteParts.joined(separator: ", ").contains("face depth") {
                     noteParts.append("without face depth")
                 }
+                if want.stereoRole != nil, rig.stereoRole == nil {
+                    noteParts.append("without stereo disparity")
+                }
                 if foaDisabledForSession, micAuthorized, !initialRoute.isExternal, !want.bluetooth,
                    hwSupportsFOA, buildOutcome.audio.strategy != .foa,
                    (setup.sound.strategy == .foa || (setup.sound.strategy == .auto && setup.sound.both)) {
@@ -2084,19 +2120,22 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                     micAuthorized: micAuthorized,
                     orientation: orientation,
                     startedAt: startedAt,
-                    preserveLocks: preserveLocks
+                    preserveLocks: preserveLocks,
+                    steppedDownForPressure: multiCamPressureBlocked && want.several,
+                    isCancelled: isCancelled
                 )
                 switch commitOutcome {
                 case .opened(let result):
                     return result
-                case .rejected(let reason, let retryOtherAudio, let systemPressureBlocked):
+                case .rejected(let reason, let retryOtherAudio, let systemPressureBlocked, let retryStart):
                     lastFailure = reason
                     AppLogger.warn("capture", "candidate failed after start (\(rig.summary), audio=\(strategy.rawValue)): \(reason)")
                     if systemPressureBlocked {
-                        multiCamPressureBlocked = true
+                        multiCamPressureBlocked = rig.stereoRole == nil
                         break audioLoop
                     }
                     if !retryOtherAudio { break audioLoop }
+                    retryStartIfNeeded(retryStart)
                     continue audioLoop
                 }
             }
@@ -2124,6 +2163,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             startedAt: startedAt,
             previousFailure: lastFailure,
             preserveLocks: preserveLocks,
+            steppedDownForPressure: multiCamPressureBlocked && want.several,
             isCancelled: isCancelled
         ) {
             return fallbackResult
@@ -2143,6 +2183,12 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         var runtimeErrorCode: Int?
         var interrupted = false
         var interruptionReason: AVCaptureSession.InterruptionReason?
+        var sawSystemPressure = false
+
+        var allowsStartRetry: Bool {
+            !sawSystemPressure
+                && !AVCaptureEngine.isNonRetryableRuntimeError(domain: runtimeErrorDomain, code: runtimeErrorCode)
+        }
     }
 
     private struct StartCandidateResult {
@@ -2150,11 +2196,12 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         let failure: String?
         let retryOtherAudio: Bool
         let systemPressureBlocked: Bool
+        var retryStart = false
     }
 
     private enum CommitOutcome {
         case opened(OpenResult)
-        case rejected(reason: String, retryOtherAudio: Bool, systemPressureBlocked: Bool)
+        case rejected(reason: String, retryOtherAudio: Bool, systemPressureBlocked: Bool, retryStart: Bool = false)
     }
 
     private struct StartProbeHandle {
@@ -2245,6 +2292,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             probe.withLockUnchecked {
                 $0.interrupted = true
                 $0.interruptionReason = raw.flatMap(AVCaptureSession.InterruptionReason.init(rawValue:))
+                if $0.interruptionReason == .videoDeviceNotAvailableDueToSystemPressure { $0.sawSystemPressure = true }
             }
         }
         let intEndTok = nc.addObserver(
@@ -2291,7 +2339,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 handle: nil,
                 failure: reason,
                 retryOtherAudio: retryOtherAudio,
-                systemPressureBlocked: systemPressureBlocked
+                systemPressureBlocked: systemPressureBlocked,
+                retryStart: (!started || !runningNow) && snap.allowsStartRetry
             )
         }
         return StartCandidateResult(handle: handle, failure: nil, retryOtherAudio: true, systemPressureBlocked: false)
@@ -2332,6 +2381,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         orientation: UIInterfaceOrientation,
         startedAt: Double,
         preserveLocks: (aeaf: Bool, awb: Bool)?,
+        steppedDownForPressure: Bool,
+        isCancelled: @Sendable () -> Bool,
         isLastResort: Bool = false
     ) -> CommitOutcome {
         // Post-start audio route preferences (speaker for A-cam sync chirp, directional polar, gain).
@@ -2353,14 +2404,21 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
         let initialProbe = probeHandle.state.withLockUnchecked { $0 }
         if let rej = Self.probeRejection(initialProbe, session: builtSession, rejectSystemPressureMultiCam: rig.several) {
+            let retryStart = !builtSession.isRunning && initialProbe.allowsStartRetry
             probeHandle.remove()
             rejectCandidateSession(builtSession, outcome: outcome)
-            return .rejected(reason: rej.reason, retryOtherAudio: rej.retryOtherAudio, systemPressureBlocked: rej.systemPressureBlocked)
+            return .rejected(reason: rej.reason, retryOtherAudio: rej.retryOtherAudio, systemPressureBlocked: rej.systemPressureBlocked, retryStart: retryStart)
+        }
+
+        if let role = rig.stereoRole, !Self.stereoReady(role: role, rig: rig, outcome: outcome) {
+            probeHandle.remove()
+            rejectCandidateSession(builtSession, outcome: outcome)
+            return .rejected(reason: "stereo disparity unavailable with requested cameras", retryOtherAudio: false, systemPressureBlocked: false)
         }
 
         self.session = builtSession
         self.audioInput = outcome.audioInput
-        self.built = (want, effectiveSetup)
+        self.built = (want, effectiveSetup, steppedDownForPressure)
         self.isLastResortSession = isLastResort
         let activeSig = micAuthorized ? Self.currentAudioInputSignature() : (uid: nil, isExternal: false)
         self.builtAudioInputUID = activeSig.uid
@@ -2368,7 +2426,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         self.focusSlider = outcome.focusSlider
         self.isoSlider = outcome.isoSlider
         self.runtimeErrorRetryCount = 0
-        self.runtimeErrorRetryScheduled = false
+        self.runtimeRecovery = nil
 
         let hwCost = Double(builtSession.hardwareCost)
         let spCost = Double((builtSession as? AVCaptureMultiCamSession)?.systemPressureCost ?? 0)
@@ -2376,7 +2434,6 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         let keepAEAF = preserveLocks?.aeaf ?? false
         let keepAWB = preserveLocks?.awb ?? false
         let initialRunning = builtSession.isRunning
-        let initialInterrupted = builtSession.isInterrupted || initialProbe.interrupted
 
         stateLock.withLockUnchecked { s in
             s.effectiveSetup = effectiveSetup
@@ -2388,7 +2445,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             s.micSecondary = outcome.micSecondary
             s.audio = outcome.audio
             s.isRunning = initialRunning
-            s.isInterrupted = initialInterrupted
+            // An interruption still on after the observers attach is latched below; one that ended before must not stick.
+            s.isInterrupted = false
             s.sessionStartedHost = nowHost
             s.fallbackNote = fallbackNote
             s.latestFaceDepth = nil
@@ -2428,9 +2486,10 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         probeHandle.remove()
 
         if let rej = Self.probeRejection(postProbe, session: builtSession, rejectSystemPressureMultiCam: rig.several) {
+            let retryStart = !builtSession.isRunning && postProbe.allowsStartRetry
             teardownSessionOnQueue(clearPreview: false)
             stripSessionGraph(builtSession, alreadyConfiguring: false)
-            return .rejected(reason: rej.reason, retryOtherAudio: rej.retryOtherAudio, systemPressureBlocked: rej.systemPressureBlocked)
+            return .rejected(reason: rej.reason, retryOtherAudio: rej.retryOtherAudio, systemPressureBlocked: rej.systemPressureBlocked, retryStart: retryStart)
         }
 
         let finalRunning = builtSession.isRunning
@@ -2438,11 +2497,11 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         if !finalRunning && !finalInterrupted {
             teardownSessionOnQueue(clearPreview: false)
             stripSessionGraph(builtSession, alreadyConfiguring: false)
-            return .rejected(reason: "session stopped after startRunning", retryOtherAudio: true, systemPressureBlocked: false)
+            return .rejected(reason: "session stopped after startRunning", retryOtherAudio: true, systemPressureBlocked: false, retryStart: postProbe.allowsStartRetry)
         }
         stateLock.withLockUnchecked {
             $0.isRunning = finalRunning
-            $0.isInterrupted = finalInterrupted
+            $0.isInterrupted = $0.isInterrupted || finalInterrupted
         }
 
         clockSync.setSynchronizationClock(builtSession.synchronizationClock)
@@ -2471,8 +2530,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         if let fallbackNote {
             AppLogger.warn("capture", "stepped down: \(fallbackNote)")
         }
-        if finalInterrupted {
-            onTrouble?(Self.interruptionMessage(for: postProbe.interruptionReason))
+        if finalInterrupted, session === builtSession, !isCancelled() {
+            onTrouble?(.interrupted(Self.interruption(for: postProbe.interruptionReason)))
         }
 
         return .opened(makeOpenResult(session: builtSession, effectiveSetup: effectiveSetup))
@@ -2492,6 +2551,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         startedAt: Double,
         previousFailure: String,
         preserveLocks: (aeaf: Bool, awb: Bool)?,
+        steppedDownForPressure: Bool = false,
         isCancelled: @Sendable () -> Bool = { false }
     ) -> OpenResult? {
         if isCancelled() { return nil }
@@ -2581,13 +2641,14 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                     var eff = setup
                     eff.lidar = false
                     eff.depth = false
+                    eff.stereoDepth = false
                     if eff.beside || !front {
                         eff.face.on = false
                     } else {
                         eff.room.on = false
                     }
                     eff[keyPath: leadRole.keyPath] = leadEye.want
-                    let effRig = Rig(eff, front: front, hasLaser: false, hasTrueDepth: false)
+                    let effRig = Rig(eff, front: front, gear: .empty)
                     let cam = leadEye.want
                     let sideLabel = leadRole.isFront ? "front" : "back"
                     let colourLabel = cam.colour == .normal ? "SDR" : cam.colour.name
@@ -2608,11 +2669,13 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                         orientation: orientation,
                         startedAt: startedAt,
                         preserveLocks: preserveLocks,
+                        steppedDownForPressure: steppedDownForPressure,
+                        isCancelled: isCancelled,
                         isLastResort: true
                     ) {
                     case .opened(let result):
                         return result
-                    case .rejected(let reason, _, _):
+                    case .rejected(let reason, _, _, _):
                         AppLogger.warn("capture", "last-resort failed after start (\(device.deviceType.rawValue), presetOnly=\(presetOnly), audio=\(withAudio)): \(reason)")
                         continue
                     }
@@ -2925,7 +2988,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             }
             seenPhysicalIDs.formUnion(physical)
         }
-        if !gear.isSimulated, !gear.together.isEmpty {
+        if !gear.isSimulated, !gear.together.isEmpty || devices.contains(where: { $0.deviceType == .builtInDualWideCamera }) {
             let ids = devices.map { d in
                 (d.position == .front ? "front " : "back ") + GearDiscovery.canonicalLensName(for: d.deviceType)
             }
@@ -2956,7 +3019,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         for role in orderedRoles {
             guard let want = rig.cameras[role] else { continue }
             let sharesLiDAR = (rig.lidarSharedRole == role)
-            guard let device = Self.resolveDevice(role: role, camera: want, useLiDAR: sharesLiDAR) else {
+            guard let device = Self.resolveDevice(role: role, camera: want, useLiDAR: sharesLiDAR, useStereo: rig.stereoRole == role) else {
                 outcome.reason = "no device for \(role.rawValue)"
                 return outcome
             }
@@ -2997,7 +3060,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             guard let want = rig.cameras[role], let device = resolvedDevices[role] else { continue }
             let isLead = (role == rig.lead)
             let sharesLiDAR = (rig.lidarSharedRole == role)
-            let wantsDepth = (role == .face && rig.depth) || sharesLiDAR
+            let wantsDepth = (role == .face && rig.depth) || sharesLiDAR || rig.stereoRole == role
 
             if role == .face {
                 softLeaf("centerStage.mode", onError: { AppLogger.warn("capture", $0) }) {
@@ -3116,11 +3179,11 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 }
             }
 
-            // Attach depth output when TrueDepth (face) or shared LiDAR (back/room).
+            // Attach TrueDepth (face), shared LiDAR or dual-wide disparity (back/room).
             if wantsDepth {
                 let depthOut = role == .face ? outcome.faceDepthOut : outcome.roomDepthOut
                 if let depthPort = input.ports(for: .depthData, sourceDeviceType: device.deviceType, sourceDevicePosition: pos).first,
-                   let depthFmt = Self.selectDepthFormat(for: activeFormat, isFace: role == .face),
+                   let depthFmt = Self.selectDepthFormat(for: activeFormat, isFace: role == .face, stereo: rig.stereoRole == role),
                    s.canAddOutput(depthOut) {
                     var depthFmtApplied = false
                     do {
@@ -3265,6 +3328,12 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             return outcome
         }
 
+        if rig.stereoRole != nil, outcome.roomDepthOut.connection(with: .depthData) == nil
+            || (rig.depth && outcome.faceDepthOut.connection(with: .depthData) == nil) {
+            outcome.reason = "missing depth connection with stereo disparity"
+            rejectCandidateSession(s, outcome: outcome)
+            return outcome
+        }
         let cost = Double(s.hardwareCost)
         outcome.hardwareCost = cost
         guard cost <= 1.0 else {
@@ -3469,6 +3538,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 AppLogger.warn("capture", "activeFormat did not apply on \(device.localizedName)")
                 return false
             }
+            if device.deviceType == .builtInDualWideCamera, !Self.setStereoZoomLocked(device) { return false }
             if device.activeFormat.isAutoVideoFrameRateSupported {
                 softLeaf("device.autoVideoFrameRate", onError: { AppLogger.warn("capture", $0) }) {
                     device.isAutoVideoFrameRateEnabled = false
@@ -3623,7 +3693,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             softLeaf("conn.mirrorOff") { conn.isVideoMirrored = false }
         }
         var llnrActive = false
-        if #available(iOS 27.0, *) {
+        if #available(iOS 27.0, *), ShippedAPI.lowLightNoiseReduction {
             // MUST set automaticallyEnablesLowLightVideoNoiseReduction = false BEFORE setting isLowLightVideoNoiseReductionEnabled.
             let cleared = softLeaf("conn.autoLowLightNR", onError: { AppLogger.warn("capture", $0) }) {
                 conn.automaticallyEnablesLowLightVideoNoiseReduction = false
@@ -3775,7 +3845,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 rollbackFOA()
                 return false
             }
-            if #available(iOS 26.4, *), input.isAudioZoomSupported {
+            if #available(iOS 26.4, *), ShippedAPI.audioZoom, input.isAudioZoomSupported {
                 softLeaf("mic.audioZoomOff", onError: { AppLogger.warn("capture", $0) }) {
                     input.isAudioZoomEnabled = false
                 }
@@ -3837,7 +3907,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 input.multichannelAudioMode = .stereo
             }) else { return false }
             softLeaf("mic.stereo.layoutUnknown") { primary.spatialAudioChannelLayoutTag = kAudioChannelLayoutTag_Unknown }
-            if #available(iOS 26.4, *), input.isAudioZoomSupported {
+            if #available(iOS 26.4, *), ShippedAPI.audioZoom, input.isAudioZoomSupported {
                 softLeaf("mic.audioZoomOff") { input.isAudioZoomEnabled = false }
             }
             let preferFront = rig.soundSide == .me
@@ -4239,6 +4309,23 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
     // MARK: - Observers & Teardown
 
+    private func isCurrentSession(_ s: AVCaptureSession, generation: UInt64) -> Bool {
+        session === s && stateLock.withLockUnchecked { $0.openGeneration == generation }
+    }
+
+    // An internal rebuild changes the session and its generation, but keeps the open request.
+    private func rebuildCancellation() -> @Sendable () -> Bool {
+        let request = openRequestToken.withLock { $0 }
+        let cancelled = OSAllocatedUnfairLock(initialState: AppForegroundGate.isBackgrounded)
+        return { [openRequestToken] in
+            let cancelNow = openRequestToken.withLock { $0 } != request || AppForegroundGate.isBackgrounded
+            return cancelled.withLock {
+                $0 = $0 || cancelNow
+                return $0
+            }
+        }
+    }
+
     private func attachObservers(
         session s: AVCaptureSession,
         eyes: [Role: Eye],
@@ -4259,27 +4346,59 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 }
                 guard isCurrent else { return }
                 AppLogger.error("capture", "runtime error: \(err?.localizedDescription ?? "unknown") (\(err?.code ?? 0))")
-                self.onTrouble?("The camera stopped")
+                let isCancelled = self.rebuildCancellation()
                 self.sessionQueue.async { [weak self, weak s] in
-                    guard let self, let s, self.session === s else { return }
+                    guard let self, let s, self.isCurrentSession(s, generation: attachedGen) else { return }
                     let runningNow = s.isRunning
                     let interruptedNow = s.isInterrupted
-                    self.stateLock.withLockUnchecked {
+                    let detail = err?.localizedDescription ?? self.runtimeRecovery?.detail
+                    guard self.isCurrentSession(s, generation: attachedGen) else { return }
+                    guard !isCancelled() else {
+                        if Self.isNonRetryableRuntimeError(err) { self.built = nil }
+                        return
+                    }
+                    let wasInterrupted = self.stateLock.withLockUnchecked {
+                        let previous = $0.isInterrupted
                         $0.isRunning = runningNow
-                        $0.isInterrupted = interruptedNow
+                        $0.isInterrupted = previous || interruptedNow
+                        return previous
+                    }
+                    let effectiveInterrupted = wasInterrupted || interruptedNow
+                    if effectiveInterrupted {
+                        self.endRecoveryForInterruption(s, generation: attachedGen, wasInterrupted: wasInterrupted)
                     }
                     if Self.isNonRetryableRuntimeError(err) {
                         if !self.isRecording,
-                           !AppForegroundGate.isBackgrounded,
                            !self.isLastResortSession,
                            Self.isConfigOrCostRuntimeError(domain: err?.domain, code: err?.code) {
+                            if self.runtimeRecovery == nil, !effectiveInterrupted, !isCancelled(), !s.isInterrupted, !self.isInterrupted {
+                                self.onTrouble?(.recovering)
+                            }
                             let (setup, front, gear, orientation, aeaf, awb) = self.stateLock.withLockUnchecked {
                                 ($0.setup, $0.front, $0.gear, $0.orientation, $0.aeafLocked, $0.awbLocked)
                             }
-                            let want = self.built?.want ?? Rig(setup, front: front, hasLaser: gear.laser, hasTrueDepth: gear.trueDepth)
+                            let want = self.built?.want ?? Rig(setup, front: front, gear: gear)
                             let micAuthorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
                             let startedAt = ClockSync.hostTimeNow()
                             let failureDesc = "async runtime error: \(err?.localizedDescription ?? "unknown") (\(err?.code ?? 0))"
+                            if self.built?.real.stereoDepth == true {
+                                self.teardownSessionOnQueue(clearPreview: false)
+                                if let recovered = try? self.openOnQueue(
+                                    setup: setup, front: front, gear: gear, orientation: orientation,
+                                    preserveLocks: (aeaf: aeaf, awb: awb), skipStereo: true,
+                                    isCancelled: isCancelled
+                                ) {
+                                    guard !isCancelled() else { return }
+                                    self.onSessionReopened?(recovered)
+                                    return
+                                }
+                                // openOnQueue already tried the last-resort single camera.
+                                guard !isCancelled() else { return }
+                                AppLogger.error("capture", "last-resort recovery failed after \(failureDesc)")
+                                self.built = nil
+                                self.onTrouble?(.stopped(detail: detail))
+                                return
+                            }
                             AppLogger.warn("capture", "attempting last-resort single-camera recovery after \(failureDesc)")
                             self.teardownSessionOnQueue(clearPreview: false)
                             let probeMicInput: AVCaptureDeviceInput? = micAuthorized
@@ -4299,21 +4418,36 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                                 orientation: orientation,
                                 startedAt: startedAt,
                                 previousFailure: failureDesc,
-                                preserveLocks: (aeaf: aeaf, awb: awb)
+                                preserveLocks: (aeaf: aeaf, awb: awb),
+                                isCancelled: isCancelled
                             ) {
+                                guard !isCancelled() else { return }
                                 self.onSessionReopened?(recovered)
                                 return
                             }
+                            guard !isCancelled() else { return }
                             AppLogger.error("capture", "last-resort recovery failed after \(failureDesc)")
                             self.built = nil
-                            self.onTrouble?("The camera stopped")
+                            self.onTrouble?(.stopped(detail: detail))
                             return
                         }
                         AppLogger.error("capture", "skipping blind restart for non-retryable runtime error (\(err?.code ?? 0))")
                         self.built = nil
+                        self.reportSessionStopped(s, generation: attachedGen, detail: detail)
                         return
                     }
-                    self.scheduleRuntimeErrorRestart(for: s, deferralCount: 0)
+                    if runningNow, !effectiveInterrupted {
+                        self.reportSessionRunning(s, generation: attachedGen)
+                        return
+                    }
+                    self.runtimeRecovery?.detail = detail
+                    guard !effectiveInterrupted, self.runtimeRecovery == nil,
+                          self.runtimeErrorRetryCount < Self.maxRuntimeErrorRetries else { return }
+                    let recoveryID = UUID()
+                    guard !isCancelled(), !s.isInterrupted, !self.isInterrupted else { return }
+                    self.runtimeRecovery = (recoveryID, detail)
+                    self.onTrouble?(.recovering)
+                    self.scheduleRuntimeErrorRestart(for: s, generation: attachedGen, recoveryID: recoveryID, deferralCount: 0)
                 }
             }
         )
@@ -4332,7 +4466,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 }
                 guard isCurrent else { return }
                 AppLogger.warn("capture", "interrupted: reason=\(raw ?? -1)")
-                self.onTrouble?(Self.interruptionMessage(for: reason))
+                guard self.stateLock.withLockUnchecked({ $0.openGeneration == attachedGen }) else { return }
+                self.onTrouble?(.interrupted(Self.interruption(for: reason)))
             }
         )
 
@@ -4341,7 +4476,10 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 guard let self else { return }
                 AppLogger.info("capture", "interruption ended")
                 self.sessionQueue.async { [weak self, weak s] in
-                    guard let self, let s, self.session === s else { return }
+                    guard let self, let s, self.isCurrentSession(s, generation: attachedGen) else { return }
+                    if self.isInterrupted {
+                        self.endRecoveryForInterruption(s, generation: attachedGen, wasInterrupted: true)
+                    }
                     if !s.isRunning {
                         AppLogger.info("capture", "restarting stopped session after interruption ended")
                         let started = softLeaf("session.restartAfterInterruption", onError: { AppLogger.warn("capture", $0) }) {
@@ -4353,24 +4491,30 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                     }
                     let running = s.isRunning
                     let interrupted = s.isInterrupted
+                    guard self.isCurrentSession(s, generation: attachedGen) else { return }
                     self.stateLock.withLockUnchecked {
                         $0.isRunning = running
                         $0.isInterrupted = interrupted
                     }
                     guard running, !interrupted else {
-                        if !running {
-                            self.onTrouble?("The camera stopped")
+                        if !running, !interrupted {
+                            // A runtime error from startRunning may already be queued with a cause or a new retry.
+                            let recoveryID = self.runtimeRecovery?.id
+                            self.sessionQueue.async { [weak self, weak s] in
+                                guard let self, let s, self.isCurrentSession(s, generation: attachedGen),
+                                      self.built != nil, self.runtimeRecovery?.id == recoveryID,
+                                      !s.isRunning, !s.isInterrupted else { return }
+                                self.reportSessionStopped(s, generation: attachedGen)
+                            }
                         }
                         return
                     }
-                    self.runtimeErrorRetryCount = 0
-                    self.runtimeErrorRetryScheduled = false
                     self.clockSync.setSynchronizationClock(s.synchronizationClock)
                     self.reapplyAudioSessionOnQueue()
                     for eye in self.stateLock.withLockUnchecked({ Array($0.eyes.values) }) {
                         self.keepColorSpace(eye)
                     }
-                    self.onInterruptionEnded?()
+                    self.reportSessionRunning(s, generation: attachedGen)
                 }
             }
         )
@@ -4379,18 +4523,19 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             nc.addObserver(forName: AVCaptureSession.didStartRunningNotification, object: s, queue: nil) { [weak self, weak s] _ in
                 guard let self, let s else { return }
                 self.sessionQueue.async { [weak self, weak s] in
-                    guard let self, let s, self.session === s else { return }
+                    guard let self, let s, self.isCurrentSession(s, generation: attachedGen) else { return }
                     let running = s.isRunning
                     let interrupted = s.isInterrupted
-                    let (wasRunning, startedHost) = self.stateLock.withLockUnchecked { st -> (Bool, Double) in
-                        let prev = st.isRunning
+                    let (wasRunning, wasInterrupted, startedHost) = self.stateLock.withLockUnchecked { st in
+                        let prev = (st.isRunning, st.isInterrupted, st.sessionStartedHost)
                         st.isRunning = running
                         st.isInterrupted = interrupted
-                        return (prev, st.sessionStartedHost)
+                        return prev
+                    }
+                    if interrupted {
+                        self.endRecoveryForInterruption(s, generation: attachedGen, wasInterrupted: wasInterrupted)
                     }
                     guard running else { return }
-                    self.runtimeErrorRetryCount = 0
-                    self.runtimeErrorRetryScheduled = false
                     self.clockSync.setSynchronizationClock(s.synchronizationClock)
                     let justOpened = wasRunning && (ClockSync.hostTimeNow() - startedHost) < 0.5
                     if !justOpened {
@@ -4400,7 +4545,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                         }
                     }
                     if !interrupted {
-                        self.onInterruptionEnded?()
+                        self.reportSessionRunning(s, generation: attachedGen)
                     }
                 }
             }
@@ -4420,7 +4565,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: AVAudioSession.sharedInstance(), queue: nil) { [weak self, weak s] _ in
                 guard let self else { return }
                 self.sessionQueue.async { [weak self, weak s] in
-                    guard let self, let s, self.session === s else { return }
+                    guard let self, let s, self.isCurrentSession(s, generation: attachedGen) else { return }
                     AppLogger.info("capture", "audio route changed: \(AudioToolsEngine.listeningDescription())")
                     self.scheduleAudioRouteRebuildOnQueue(delay: 0.25)
                 }
@@ -4487,51 +4632,82 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    private func scheduleRuntimeErrorRestart(for s: AVCaptureSession, deferralCount: Int) {
-        guard self.session === s, !s.isRunning else { return }
+    private func reportSessionRunning(_ s: AVCaptureSession, generation: UInt64) {
+        guard isCurrentSession(s, generation: generation), s.isRunning, !s.isInterrupted else { return }
+        runtimeErrorRetryCount = 0
+        runtimeRecovery = nil
+        if !AppForegroundGate.isBackgrounded { onInterruptionEnded?() }
+    }
+
+    private func endRecoveryForInterruption(_ s: AVCaptureSession, generation: UInt64, wasInterrupted: Bool) {
+        guard runtimeRecovery != nil, isCurrentSession(s, generation: generation) else { return }
+        runtimeRecovery = nil
+        if !wasInterrupted, !AppForegroundGate.isBackgrounded { onTrouble?(.interrupted(.unknown)) }
+    }
+
+    private func reportSessionStopped(_ s: AVCaptureSession, generation: UInt64, detail: String? = nil) {
+        guard isCurrentSession(s, generation: generation) else { return }
+        let failure = detail ?? runtimeRecovery?.detail
+        runtimeRecovery = nil
+        if !AppForegroundGate.isBackgrounded { onTrouble?(.stopped(detail: failure)) }
+    }
+
+    private func scheduleRuntimeErrorRestart(for s: AVCaptureSession, generation: UInt64, recoveryID: UUID, deferralCount: Int) {
+        guard isCurrentSession(s, generation: generation), runtimeRecovery?.id == recoveryID else { return }
         if AppForegroundGate.isBackgrounded {
             AppLogger.info("capture", "deferring runtime error restart while backgrounded")
+            runtimeRecovery = nil
             return
         }
-        if isRecording {
-            guard deferralCount < 20 else {
-                AppLogger.warn("capture", "runtime error restart deferred too long waiting for recording to stop")
-                return
-            }
-            sessionQueue.asyncAfter(deadline: .now() + 0.35) { [weak self, weak s] in
-                guard let self, let s else { return }
-                self.scheduleRuntimeErrorRestart(for: s, deferralCount: deferralCount + 1)
-            }
+        let running = s.isRunning
+        let interrupted = s.isInterrupted
+        let wasInterrupted = stateLock.withLockUnchecked {
+            let previous = $0.isInterrupted
+            $0.isRunning = running
+            $0.isInterrupted = previous || interrupted
+            return previous
+        }
+        // During an interruption, interruptionEnded owns the restart and its outcome.
+        if interrupted || wasInterrupted {
+            endRecoveryForInterruption(s, generation: generation, wasInterrupted: wasInterrupted)
             return
         }
-        guard !runtimeErrorRetryScheduled else { return }
+        if running {
+            reportSessionRunning(s, generation: generation)
+            return
+        }
         guard runtimeErrorRetryCount < Self.maxRuntimeErrorRetries else {
             AppLogger.error("capture", "runtime error restart limit (\(Self.maxRuntimeErrorRetries)) reached")
+            reportSessionStopped(s, generation: generation)
             return
         }
-        let delay = pow(2.0, Double(runtimeErrorRetryCount))
-        runtimeErrorRetryScheduled = true
+        let waitingForTake = isRecording
+        if waitingForTake, deferralCount >= 20 {
+            AppLogger.warn("capture", "runtime error restart deferred too long waiting for recording to stop")
+            reportSessionStopped(s, generation: generation)
+            return
+        }
+        let delay = waitingForTake ? 0.35 : pow(2.0, Double(runtimeErrorRetryCount))
         sessionQueue.asyncAfter(deadline: .now() + delay) { [weak self, weak s] in
-            guard let self, let s, self.session === s else { return }
-            self.runtimeErrorRetryScheduled = false
-            guard !s.isRunning else { return }
-            if AppForegroundGate.isBackgrounded { return }
-            if self.isRecording {
-                self.scheduleRuntimeErrorRestart(for: s, deferralCount: 0)
+            guard let self, let s, self.isCurrentSession(s, generation: generation),
+                  self.runtimeRecovery?.id == recoveryID else { return }
+            if waitingForTake || self.isRecording || s.isRunning || s.isInterrupted || self.isInterrupted || AppForegroundGate.isBackgrounded {
+                self.scheduleRuntimeErrorRestart(
+                    for: s, generation: generation, recoveryID: recoveryID,
+                    deferralCount: deferralCount + (waitingForTake ? 1 : 0)
+                )
                 return
             }
-            guard self.runtimeErrorRetryCount < Self.maxRuntimeErrorRetries else { return }
             self.runtimeErrorRetryCount += 1
             let attempt = self.runtimeErrorRetryCount
             AppLogger.info("capture", "restarting session after runtime error (attempt \(attempt)/\(Self.maxRuntimeErrorRetries))")
             softLeaf("session.restart", onError: { AppLogger.warn("capture", $0) }) {
                 s.startRunning()
             }
-            let running = s.isRunning
-            let interrupted = s.isInterrupted
-            self.stateLock.withLockUnchecked {
-                $0.isRunning = running
-                $0.isInterrupted = interrupted
+            // Let notifications queued by startRunning resolve the attempt first, then check for a silent failure.
+            self.sessionQueue.async { [weak self, weak s] in
+                guard let self, let s else { return }
+                self.scheduleRuntimeErrorRestart(for: s, generation: generation, recoveryID: recoveryID, deferralCount: 0)
             }
         }
     }
@@ -4578,22 +4754,22 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         isNonRetryableRuntimeError(domain: error?.domain, code: error?.code)
     }
 
-    private static func interruptionMessage(for reason: AVCaptureSession.InterruptionReason?) -> String {
+    private static func interruption(for reason: AVCaptureSession.InterruptionReason?) -> CaptureInterruption {
         switch reason {
         case .videoDeviceNotAvailableInBackground:
-            return "You left the app"
+            return .background
         case .audioDeviceInUseByAnotherClient:
-            return "A call came in"
+            return .microphoneInUse
         case .videoDeviceInUseByAnotherClient:
-            return "Another app took the camera"
+            return .cameraInUse
         case .videoDeviceNotAvailableWithMultipleForegroundApps:
-            return "Camera unavailable in split view"
+            return .multipleApps
         case .videoDeviceNotAvailableDueToSystemPressure:
-            return "The phone got too hot"
+            return .systemPressure
         case .sensitiveContentMitigationActivated:
-            return "Camera paused by system"
+            return .pausedBySystem
         default:
-            return "Interrupted"
+            return .unknown
         }
     }
 
@@ -4604,11 +4780,13 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
     private func scheduleAudioRouteRebuildOnQueue(delay: TimeInterval) {
         pendingRouteRebuild?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+        guard let s = session else { return }
+        let generation = stateLock.withLockUnchecked { $0.openGeneration }
+        let isCancelled = rebuildCancellation()
+        let work = DispatchWorkItem { [weak self, weak s] in
+            guard let self, let s, self.isCurrentSession(s, generation: generation) else { return }
             self.pendingRouteRebuild = nil
-            guard self.session != nil,
-                  AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+            guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
             let sig = Self.currentAudioInputSignature()
             // Ignore transient empty input routes mid-audiomxd transition; a follow-up notification
             // arrives once the replacement port (e.g. built-in mic) attaches.
@@ -4633,6 +4811,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 self.built = nil
                 return
             }
+            guard !isCancelled() else { return }
             let (setup, front, gear, orientation) = self.stateLock.withLockUnchecked {
                 ($0.setup, $0.front, $0.gear, $0.orientation)
             }
@@ -4642,11 +4821,15 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             )
             self.built = nil
             do {
-                let result = try self.openOnQueue(setup: setup, front: front, gear: gear, orientation: orientation)
+                let result = try self.openOnQueue(
+                    setup: setup, front: front, gear: gear, orientation: orientation, isCancelled: isCancelled
+                )
+                guard !isCancelled() else { return }
                 self.onSessionReopened?(result)
             } catch {
+                guard !(error is CancellationError), !isCancelled() else { return }
                 AppLogger.error("capture", "audio route rebuild failed: \(error.localizedDescription)")
-                self.onTrouble?(error.localizedDescription)
+                self.onTrouble?(.stopped(detail: error.localizedDescription))
             }
         }
         pendingRouteRebuild = work
@@ -4774,7 +4957,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             $0.lastTHost = 0
         }
         runtimeErrorRetryCount = 0
-        runtimeErrorRetryScheduled = false
+        runtimeRecovery = nil
 
         for eye in old.eyes {
             eye.follow.stopFollow()
@@ -4872,7 +5055,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         let beside = (lead == .room)
         let targetSec = light.seconds(main.want.fps)
 
-        if light.way == .follow {
+        let canFollow = light.way == .follow && main.device.isExposureModeSupported(.custom)
+        if canFollow {
             let short = (lead == .face) ? light.short(main.want.fps) : nil
             let lo = short ?? targetSec
             if !main.follow.fits(shortest: lo, longest: targetSec, aperture: light.aperture) {
@@ -4895,7 +5079,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             setMaxExposureLocked(main.device, seconds: targetSec)
         }
 
-        exposure.apply(light: light, to: main.device, fps: main.want.fps, controlExposure: light.way != .follow)
+        exposure.apply(light: light, to: main.device, fps: main.want.fps, controlExposure: !canFollow)
         if aeafLocked {
             main.follow.setAEAFLocked(true, on: main.device, light: light, fps: main.want.fps)
         }
@@ -4907,7 +5091,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         if !beside, let room = eyes[.room] {
             let short = setup.shutter > 0 ? (1.0 / setup.shutter) : (1.0 / 240.0)
             let long = setup.shutter > 0 ? short : (1.0 / 120.0)
-            if light.way == .follow {
+            if light.way == .follow, room.device.isExposureModeSupported(.custom) {
                 if !room.follow.fits(shortest: short, longest: long) {
                     room.follow.configureFollow(
                         device: room.device,
@@ -4931,6 +5115,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
     }
 
     private func verifyFOAOrFallbackForSession() async throws {
+        let isCancelled = rebuildCancellation()
         let initial = stateLock.withLockUnchecked {
             (
                 strategy: $0.audio.strategy,
@@ -4962,10 +5147,10 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         guard lastHeard == 0 || (ClockSync.hostTimeNow() - lastHeard) > 0.5 else { return }
 
         let expectedGen = initial.gen
-        let reopened = try await runOnSessionQueue { () -> OpenResult? in
+        try await runOnSessionQueue {
             guard let activeSession = self.session else {
                 AppLogger.info("capture", "skipping FOA fallback reopen; session closed")
-                return nil
+                return
             }
             let snap = self.stateLock.withLockUnchecked {
                 (
@@ -4983,7 +5168,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                     awb: $0.awbLocked
                 )
             }
-            guard snap.gen == expectedGen,
+            guard snap.gen == expectedGen, !isCancelled(), self.runtimeRecovery == nil,
                   !snap.interrupted,
                   !activeSession.isInterrupted,
                   !snap.hasActiveTake,
@@ -4991,25 +5176,25 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                   snap.hasPrimary,
                   snap.lastHeard == 0 || (ClockSync.hostTimeNow() - snap.lastHeard) > 0.5 else {
                 AppLogger.info("capture", "skipping FOA fallback reopen; session changed, interrupted, recording, or FOA recovered")
-                return nil
+                return
             }
             AppLogger.warn("capture", "FOA delivered no audio; falling back to non-FOA audio for this rig/route")
             let sig = Self.currentAudioInputSignature()
             self.foaDisabledForSession = true
-            self.foaDisabledRig = Rig(snap.setup, front: snap.front, hasLaser: snap.gear.laser, hasTrueDepth: snap.gear.trueDepth)
+            self.foaDisabledRig = Rig(snap.setup, front: snap.front, gear: snap.gear)
             self.foaDisabledInputUID = sig.uid
             self.foaDisabledInputExternal = sig.isExternal
             self.built = nil
-            return try self.openOnQueue(
+            let reopened = try self.openOnQueue(
                 setup: snap.setup,
                 front: snap.front,
                 gear: snap.gear,
                 orientation: snap.orientation,
-                preserveLocks: (aeaf: snap.aeaf, awb: snap.awb)
+                preserveLocks: (aeaf: snap.aeaf, awb: snap.awb),
+                isCancelled: isCancelled
             )
-        }
-        if let reopened {
-            onSessionReopened?(reopened)
+            guard !isCancelled() else { throw CancellationError() }
+            self.onSessionReopened?(reopened)
         }
     }
 
@@ -5327,7 +5512,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         var initWriteErrors: [String] = []
         let hasFaceDepth = snap.faceDepthOut?.connection(with: .depthData) != nil
         let roomDepthConnection = snap.roomDepthOut?.connection(with: .depthData)
-        let hasRoomDepth = roomDepthConnection != nil
+        let roomSource: DepthBufferFile.CaptureSource = snap.effectiveSetup.stereoDepth ? .stereo : .lidar
+        let hasRoomDepth = roomDepthConnection != nil && roomSource == .lidar
         let faceDepth: DepthBufferFile? = {
             guard hasFaceDepth else { return nil }
             do {
@@ -5340,18 +5526,31 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             }
         }()
         let roomDepth: DepthBufferFile? = {
-            guard hasRoomDepth else { return nil }
+            guard roomDepthConnection != nil else { return nil }
             do {
-                return try DepthBufferFile(directory: takeDir, name: "room_depth", forceF16Metres: true)
+                return try DepthBufferFile(directory: takeDir, name: roomSource.rawValue, forceF16Metres: roomSource == .lidar)
             } catch {
                 let msg = error.localizedDescription
-                AppLogger.error("capture", "failed to open room_depth writer: \(msg)")
-                initWriteErrors.append("room_depth: \(msg)")
+                AppLogger.error("capture", "failed to open \(roomSource.rawValue) writer: \(msg)")
+                initWriteErrors.append("\(roomSource.rawValue): \(msg)")
                 return nil
             }
         }()
-        if faceDepth != nil { dropTracker.register(stream: "face_depth", nominalFPS: 30, isCFR: false) }
-        if roomDepth != nil { dropTracker.register(stream: "room_depth", nominalFPS: 30, isCFR: false) }
+        // Standalone rear depth syncs to its own device's video clock.
+        func depthFPS(_ connection: AVCaptureConnection?) -> Double {
+            guard let input = connection?.inputPorts.first?.input as? AVCaptureDeviceInput else { return 0 }
+            return HealthEvaluator.configuredDepthFPS(
+                videoDuration: input.device.activeVideoMinFrameDuration.seconds,
+                depthDuration: input.device.activeDepthDataMinFrameDuration.seconds
+            )
+        }
+        if faceDepth != nil {
+            let connection = snap.faceDepthOut?.connection(with: .depthData)
+            dropTracker.register(stream: "face_depth", nominalFPS: depthFPS(connection), isCFR: false)
+        }
+        if let roomDepth {
+            dropTracker.register(stream: roomDepth.name, nominalFPS: depthFPS(roomDepthConnection), isCFR: false)
+        }
 
         // Open uncompressed 24-bit WAV/CAF audio stems in `audio/`.
         var foaWriter: StreamingWAVWriter?
@@ -5452,13 +5651,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             let stab = eye.connection.activeVideoStabilizationMode.rawValue
             cam["active_stabilization"] = stab
             cam["ois_note"] = Self.oisNote(forStabilization: stab)
-            let focal35 = Double(eye.device.nominalFocalLengthIn35mmFilm)
-            if focal35.isFinite, focal35 > 0 {
-                cam["focal_length_35mm"] = focal35
-            }
-            if eye.device.minimumFocusDistance > 0 {
-                cam["min_focus_distance_m"] = Double(eye.device.minimumFocusDistance) / 1000.0
-            }
+            cam.merge(Self.lensFacts(for: eye.device)) { existing, _ in existing }
             if let rs = eye.readout.seconds, rs.isFinite {
                 cam["readout_s"] = rs
             }
@@ -5766,7 +5959,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             }
             if ticket.enqueued {
                 var sysFlicker = false
-                if #available(iOS 27.0, *) {
+                if #available(iOS 27.0, *), ShippedAPI.exposureSignals {
                     sysFlicker = eye.device.activeExposureSignals.contains(.flicker)
                 }
                 let sysFlickerFlag = sysFlicker
@@ -5875,7 +6068,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                         let detail = movie.lastError?.localizedDescription ?? msg
                         if take.latchTerminalMovieFailure(role: role, message: detail) {
                             AppLogger.error("capture", "terminal writer failure on \(role.rawValue).mov: \(detail)")
-                            onTrouble?("Recording failed (\(role.rawValue).mov): \(detail)")
+                            onTrouble?(.recordingFailed(detail: "Recording failed (\(role.rawValue).mov): \(detail)"))
                         }
                     }
                 }
@@ -6768,8 +6961,9 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             fallbackNote: snap.fallbackNote,
             leadRole: snap.lead.rawValue,
             hasSecondaryFeed: snap.eyes.count > 1,
+            requestedDepth: CaptureDepth(room: built?.want.lidar == true, face: built?.want.depth == true),
             hasFaceDepth: snap.faceDepthOut?.connection(with: .depthData) != nil,
-            hasRoomDepth: snap.roomDepthOut?.connection(with: .depthData) != nil,
+            hasRoomDepth: !snap.effectiveSetup.stereoDepth && snap.roomDepthOut?.connection(with: .depthData) != nil,
             previewAspect: aspect,
             hardwareCost: Double(s.hardwareCost),
             systemPressureCost: Double((s as? AVCaptureMultiCamSession)?.systemPressureCost ?? 0),
@@ -6782,7 +6976,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
             isRunning: snap.isRunning,
             isInterrupted: snap.isInterrupted,
             aeafLocked: snap.aeafLocked,
-            awbLocked: snap.awbLocked
+            awbLocked: snap.awbLocked,
+            steppedDownForPressure: built?.steppedDownForPressure ?? false
         )
     }
 
@@ -6792,7 +6987,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         let awb = d.whiteBalanceMode == .locked
         let af = d.focusMode == .locked
         let ap: Bool
-        if #available(iOS 27.0, *) {
+        if #available(iOS 27.0, *), ShippedAPI.lensAperture {
             ap = !d.automaticallyAdjustsLensAperture
         } else {
             ap = true
@@ -6809,7 +7004,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         return lead
     }
 
-    private static func resolveDevice(role: Role, camera: Setup.Camera, useLiDAR: Bool) -> AVCaptureDevice? {
+    private static func resolveDevice(role: Role, camera: Setup.Camera, useLiDAR: Bool, useStereo: Bool) -> AVCaptureDevice? {
+        if useStereo { return AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) }
         let isFront = role.isFront
         let pos: AVCaptureDevice.Position = isFront ? .front : .back
         let type: AVCaptureDevice.DeviceType
@@ -6821,6 +7017,41 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         }
         return AVCaptureDevice.default(type, for: .video, position: pos)
             ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: pos)
+    }
+
+    /// A dual-wide's first switch-over matches the physical wide's full field of view.
+    static func stereoWideZoom(_ switchOver: Double?, ranges: [ClosedRange<CGFloat>]) -> CGFloat? {
+        guard let switchOver, switchOver.isFinite, switchOver >= 1 else { return nil }
+        let zoom = CGFloat(switchOver)
+        return ranges.contains { $0.contains(zoom) } ? zoom : nil
+    }
+
+    private static func setStereoZoomLocked(_ device: AVCaptureDevice) -> Bool {
+        guard let zoom = stereoWideZoom(
+            device.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue,
+            ranges: device.activeFormat.supportedVideoZoomRangesForDepthDataDelivery
+        ), zoom >= device.minAvailableVideoZoomFactor, zoom <= device.maxAvailableVideoZoomFactor else { return false }
+        return softLeaf("device.stereoZoom") { device.videoZoomFactor = zoom }
+    }
+
+    private static func stereoReady(role: Role, rig: Rig, outcome: CandidateOutcome) -> Bool {
+        guard let eye = outcome.eyes[role], let want = rig.cameras[role],
+              outcome.eyes.count == rig.cameras.count, outcome.eyes.values.allSatisfy({ $0.connection.isActive }),
+              outcome.roomDepthOut.connection(with: .depthData)?.isActive == true, !outcome.roomDepthOut.isFilteringEnabled,
+              !rig.depth || outcome.faceDepthOut.connection(with: .depthData)?.isActive == true,
+              let depth = eye.device.activeDepthDataFormat,
+              CMFormatDescriptionGetMediaSubType(depth.formatDescription) == kCVPixelFormatType_DisparityFloat16,
+              let zoom = stereoWideZoom(
+                eye.device.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue,
+                ranges: eye.device.activeFormat.supportedVideoZoomRangesForDepthDataDelivery
+              ) else { return false }
+        let dims = CMVideoFormatDescriptionGetDimensions(eye.device.activeFormat.formatDescription)
+        return abs(eye.device.videoZoomFactor - zoom) <= 1e-3 && Int(dims.width) == want.width && Int(dims.height) == want.height
+            && setupColour(for: eye.device.activeColorSpace) == want.colour
+            && (want.stabilisation == 0 || eye.connection.activeVideoStabilizationMode.rawValue == want.stabilisation)
+            && eye.lowLightNREnabled == want.lowLightNR
+            && abs(1 / eye.device.activeVideoMinFrameDuration.seconds - want.fps) <= 0.05
+            && abs(1 / eye.device.activeVideoMaxFrameDuration.seconds - want.fps) <= 0.05
     }
 
     private static let bayerPixelFormats: Set<OSType> = [
@@ -6848,11 +7079,17 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         multiCam: Bool,
         preferDepth: Bool
     ) -> (AVCaptureDevice.Format, AVCaptureColorSpace)? {
+        let stereo = device.deviceType == .builtInDualWideCamera
+        let switchOver = stereo ? device.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue : nil
         let basePool = device.formats.filter { f in
             let sub = CMFormatDescriptionGetMediaSubType(f.formatDescription)
             guard !bayerPixelFormats.contains(sub),
                   !multiCam || f.isMultiCamSupported else {
                 return false
+            }
+            if stereo {
+                guard stereoWideZoom(switchOver, ranges: f.supportedVideoZoomRangesForDepthDataDelivery) != nil,
+                      selectDepthFormat(for: f, isFace: false, stereo: true) != nil else { return false }
             }
             return f.videoSupportedFrameRateRanges.contains {
                 $0.minFrameRate <= want.fps + 0.05 && $0.maxFrameRate >= want.fps - 0.05
@@ -6931,7 +7168,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
                 stabPenalty = 0
             }
             var llnrPenalty: Double = 0
-            if want.lowLightNR, #available(iOS 27.0, *), !f.isLowLightVideoNoiseReductionSupported {
+            if #available(iOS 27.0, *), ShippedAPI.lowLightNoiseReduction, want.lowLightNR, !f.isLowLightVideoNoiseReductionSupported {
                 llnrPenalty = 5_000
             }
             let fullRangePenalty: Double = (sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
@@ -6977,6 +7214,7 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
 
         for strictBitDepth in [true, false] {
             for colour in order {
+                if stereo, !strictBitDepth || colour != want.colour { continue }
                 for space in spaces(for: colour) {
                     let matching = fits.filter { f in
                         guard f.supportedColorSpaces.contains(space) else { return false }
@@ -7061,8 +7299,8 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         return (chosen, bestSpace(chosen), fps)
     }
 
-    private static func selectDepthFormat(for videoFormat: AVCaptureDevice.Format, isFace: Bool) -> AVCaptureDevice.Format? {
-        let preferredTypes: [OSType] = [
+    private static func selectDepthFormat(for videoFormat: AVCaptureDevice.Format, isFace: Bool, stereo: Bool = false) -> AVCaptureDevice.Format? {
+        let preferredTypes: [OSType] = stereo ? [kCVPixelFormatType_DisparityFloat16] : [
             kCVPixelFormatType_DepthFloat16,
             kCVPixelFormatType_DepthFloat32,
             kCVPixelFormatType_DisparityFloat16,
@@ -7147,6 +7385,57 @@ final class AVCaptureEngine: NSObject, @unchecked Sendable {
         case .P3_D65: return .p3D65
         default: return .rec709
         }
+    }
+
+    private static func lensFacts(for device: AVCaptureDevice) -> [String: Any] {
+        let lens: AVCaptureDevice
+        if device.isVirtualDevice {
+            let constituents = device.constituentDevices
+            lens = device.activePrimaryConstituent
+                ?? constituents.first(where: { $0.deviceType == .builtInWideAngleCamera })
+                ?? constituents.first
+                ?? device
+        } else {
+            lens = device
+        }
+        var bounds: (Double, Double)?
+        if #available(iOS 27.0, *), ShippedAPI.lensAperture {
+            let format = lens.activeFormat
+            bounds = (Double(format.minLensAperture), Double(format.maxLensAperture))
+        }
+        return lensFacts(
+            focal35: Double(lens.nominalFocalLengthIn35mmFilm),
+            fov: Double(device.activeFormat.videoFieldOfView), zoom: Double(device.videoZoomFactor),
+            minFocusMM: lens.minimumFocusDistance, aperture: Double(lens.lensAperture), bounds: bounds
+        )
+    }
+
+    static func lensFacts(
+        focal35: Double, fov: Double, zoom: Double = 1, minFocusMM: Int, aperture: Double, bounds: (Double, Double)?
+    ) -> [String: Any] {
+        var facts: [String: Any] = [:]
+        if focal35.isFinite, focal35 > 0 {
+            facts["focal_length_35mm"] = focal35
+            facts["focal_35mm"] = focal35
+        }
+        if fov.isFinite, fov > 0, zoom.isFinite, zoom >= 1 {
+            let degrees = zoom > 1 ? atan(tan(fov * .pi / 360) / zoom) * 360 / .pi : fov
+            if degrees.isFinite, degrees > 0 { facts["fov_deg"] = degrees }
+        }
+        if minFocusMM > 0 {
+            facts["min_focus_distance_m"] = Double(minFocusMM) / 1000.0
+            facts["min_focus_mm"] = minFocusMM
+        }
+        let (lo, hi) = bounds ?? (aperture, aperture)
+        guard lo.isFinite, hi.isFinite else { return facts }
+        if lo > 0, lo < hi {
+            facts["aperture_min"] = lo
+            facts["aperture_max"] = hi
+        } else if lo == hi, aperture.isFinite, aperture > 0 {
+            facts["aperture_min"] = aperture
+            facts["aperture_max"] = aperture
+        }
+        return facts
     }
 
     private static func applyColorMetadata(_ desc: ColorDescriptor, into cam: inout [String: Any]) {
@@ -7395,7 +7684,10 @@ extension AVCaptureEngine:
         timestamp: CMTime,
         connection: AVCaptureConnection
     ) {
-        let owned = stateLock.withLockUnchecked { output === $0.roomDepthOut || output === $0.faceDepthOut }
+        let (owned, stereo) = stateLock.withLockUnchecked { s in
+            let room = output === s.roomDepthOut
+            return (room || output === s.faceDepthOut, room && s.effectiveSetup.stereoDepth)
+        }
         guard owned else { return }
 
         // Convert disparity to DepthFloat16 outside `stateLock` so the live Metal depth overlay
@@ -7403,12 +7695,12 @@ extension AVCaptureEngine:
         let isDisparity = depthData.depthDataType == kCVPixelFormatType_DisparityFloat16
             || depthData.depthDataType == kCVPixelFormatType_DisparityFloat32
         var metricDepth = depthData
-        if isDisparity, depthData.availableDepthDataTypes.contains(kCVPixelFormatType_DepthFloat16) {
+        if !stereo, isDisparity, depthData.availableDepthDataTypes.contains(kCVPixelFormatType_DepthFloat16) {
             softLeaf("depth.convertDisparityToF16", onError: { AppLogger.warn("capture", $0) }) {
                 metricDepth = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat16)
             }
         }
-        let previewMap: CVPixelBuffer? = (metricDepth.depthDataType == kCVPixelFormatType_DepthFloat16
+        let previewMap: CVPixelBuffer? = !stereo && (metricDepth.depthDataType == kCVPixelFormatType_DepthFloat16
             || metricDepth.depthDataType == kCVPixelFormatType_DepthFloat32)
             ? metricDepth.depthDataMap
             : nil
@@ -7428,8 +7720,8 @@ extension AVCaptureEngine:
             return (room, face, s.activeTake, s.thermalShedLevel)
         }
         guard isRoom || isFace, let take else { return }
-        let streamName = isRoom ? "room_depth" : "face_depth"
-        guard let file = isRoom ? take.roomDepth : take.faceDepth else { return }
+        guard let file = isRoom ? take.roomDepth : take.faceDepth, file.isStereoDisparity == stereo else { return }
+        let streamName = file.name
 
         let rawPTS = timestamp.isNumeric ? timestamp.seconds : ClockSync.hostTimeNow()
         let tHost = timestamp.isNumeric ? clockSync.convertToHostSeconds(timestamp) : rawPTS
@@ -7444,6 +7736,9 @@ extension AVCaptureEngine:
             seenIndex = take.faceDepthSeenCount
         }
 
+        if !stereo, seenIndex == 1 {
+            file.noteFirstFrame(accuracy: depthData.depthDataAccuracy, quality: depthData.depthDataQuality, filtered: depthData.isDepthDataFiltered)
+        }
         if shedLevel >= 3 || (shedLevel == 2 && seenIndex % 2 == 0) {
             take.markThermalShed(streamName)
             take.dropTracker.recordDrop(
@@ -7459,7 +7754,7 @@ extension AVCaptureEngine:
 
         let drops = take.dropTracker
         let ok = file.append(
-            depthData: metricDepth,
+            depthData: stereo ? depthData : metricDepth,
             tHost: tHost,
             calibrationCard: { LensCalibrationEngine.card(from: $0) }
         ) { succeeded in
@@ -7476,7 +7771,7 @@ extension AVCaptureEngine:
             }
         }
         if ok {
-            if isRoom, file.count % 10 == 1 {
+            if isRoom, !stereo, file.count % 10 == 1 {
                 take.judge.recordLaserReach(Self.nearFraction(of: metricDepth.depthDataMap))
             }
         } else {
@@ -7498,7 +7793,7 @@ extension AVCaptureEngine:
         reason: AVCaptureOutput.DataDroppedReason
     ) {
         let (streamName, take) = stateLock.withLockUnchecked { s -> (String?, ActiveTake?) in
-            if output === s.roomDepthOut { return ("room_depth", s.activeTake) }
+            if output === s.roomDepthOut { return (s.activeTake?.roomDepth?.name, s.activeTake) }
             if output === s.faceDepthOut { return ("face_depth", s.activeTake) }
             return (nil, nil)
         }

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import AVFoundation
 
 /// Scans internal and connected external storage roots for orphaned `.witness` bundles
@@ -49,10 +50,9 @@ enum TakeRecovery {
                     }
                     continue
                 }
-                guard url.pathExtension.lowercased() == "witness" else { continue }
+                guard url.pathExtension.lowercased() == "witness", BundleFile.isDirectory(url) else { continue }
                 let std = url.standardizedFileURL.resolvingSymlinksInPath().path
                 guard std != excludedPath, seen.insert(std).inserted else { continue }
-                guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
                 if needsRecovery(bundleURL: url) {
                     candidates.append(url)
                 }
@@ -69,16 +69,10 @@ enum TakeRecovery {
         return reports
     }
 
-    /// Returns `true` if `bundleURL` is missing `info.json`, has `unfinished: true` (not yet recovered),
-    /// or has an uncommitted `journal.jsonl`.
+    /// Repair missing or malformed metadata, unfinished takes and nonempty uncommitted logs.
     static func needsRecovery(bundleURL: URL) -> Bool {
-        let fm = FileManager.default
+        guard BundleFile.isDirectory(bundleURL) else { return false }
         let infoURL = bundleURL.appending(path: "info.json")
-        let journalURL = bundleURL.appending(path: "journal.jsonl")
-        let hasJournal = fm.fileExists(atPath: journalURL.path)
-        let journalCommitted = !hasJournal || TakeJournal.isCommitted(bundleURL: bundleURL)
-
-        let info: [String: Any]
         switch SafeJSON.readDictionaryResult(from: infoURL) {
         case .missing, .parseError:
             return true
@@ -87,25 +81,49 @@ enum TakeRecovery {
             AppLogger.warn("recovery", "skipping \(bundleURL.lastPathComponent): info.json unreadable (\(error.localizedDescription))")
             return false
         case .value(let dict):
-            info = dict
+            return needsRecovery(info: dict, at: bundleURL)
         }
-        if !journalCommitted {
-            return true
-        }
+    }
+
+    private static func needsRecovery(info: [String: Any], at bundleURL: URL) -> Bool {
         let unfinished = info["unfinished"] as? Bool ?? false
         let alreadyRecovered = info["recovered"] as? Bool ?? false
-        if unfinished && !alreadyRecovered {
-            return true
+        if unfinished {
+            // Reopening sets unfinished before the next begin lands, even on a recovered take.
+            // Only a recovery that found no playable media deliberately leaves both flags set.
+            let issues = info["health_issues"] as? [[String: Any]] ?? []
+            if !alreadyRecovered || !issues.contains(where: {
+                $0["code"] as? String == "recovered_orphan" && $0["severity"] as? String == "error"
+            }) { return true }
         }
-        return false
+        // An empty log says as little as an absent one. Don't reopen a saved take for that alone.
+        return BundleFile.isRegular(bundleURL.appending(path: "journal.jsonl"), minBytes: 1, maxBytes: TakeJournal.maxReadBytes)
+            && !TakeJournal.isCommitted(bundleURL: bundleURL)
+    }
+
+    /// A previous recovery survives reopening. Writers can still be open after part_end
+    /// and finalize_start, until the bundle is marked finished.
+    private static func interruptedWrite(info: [String: Any], entries: [TakeJournal.Entry]) -> Bool {
+        let unfinished = info["unfinished"] as? Bool
+        guard unfinished != false else { return false }
+        for entry in entries.reversed() {
+            switch entry.event {
+            case .begin, .partStart: return true
+            case .partEnd, .finalizeStart: return unfinished == true
+            case .committed: return false
+            case .checkpoint, .marker, .drop: continue
+            }
+        }
+        return unfinished == true && info["recovered"] as? Bool != true
     }
 
     /// Repairs a single orphaned `.witness` bundle and returns its `RecoveryReport`.
     static func recoverBundle(at bundleURL: URL) async -> RecoveryReport? {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: bundleURL.path) else { return nil }
+        guard BundleFile.isDirectory(bundleURL) else { return nil }
         let name = bundleURL.deletingPathExtension().lastPathComponent
         var actions: [String] = []
+        var changedPaths = Set<String>()
 
         // Check `info.json` readability up front so transient I/O or Data Protection errors never overwrite or mutate the bundle.
         let infoURL = bundleURL.appending(path: "info.json")
@@ -114,6 +132,7 @@ enum TakeRecovery {
         var infoWasCorrupt = false
         switch SafeJSON.readDictionaryResult(from: infoURL) {
         case .value(let dict):
+            guard needsRecovery(info: dict, at: bundleURL) else { return nil }
             hadInfo = true
             info = dict
         case .missing:
@@ -129,6 +148,12 @@ enum TakeRecovery {
             infoWasCorrupt = true
         }
 
+        let originalInfo = info
+        let journalURL = bundleURL.appending(path: "journal.jsonl")
+        let journalEntries = TakeJournal.readEntries(at: journalURL)
+        let interrupted = interruptedWrite(info: info, entries: journalEntries)
+        let beginFields = journalEntries.first(where: { $0.event == .begin })?.fields ?? [:]
+
         // 1. Collect all files recursively (excluding symlinks).
         let root = bundleURL.standardizedFileURL.resolvingSymlinksInPath()
         let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
@@ -140,9 +165,10 @@ enum TakeRecovery {
         var removedParts = 0
         var remaining: [URL] = []
         for u in allFiles {
-            if u.lastPathComponent.hasSuffix(".part") {
+            if interrupted, u.lastPathComponent.hasSuffix(".part") {
                 if (try? fm.removeItem(at: u)) != nil {
                     removedParts += 1
+                    changedPaths.insert(relativePath(u, from: root))
                 }
             } else {
                 remaining.append(u)
@@ -152,37 +178,43 @@ enum TakeRecovery {
             actions.append("Removed \(removedParts) stale .part file\(removedParts == 1 ? "" : "s")")
         }
 
-        // 3. Trim partial trailing non-`\n` line on `journal.jsonl` and every `.csv`.
-        let journalURL = bundleURL.appending(path: "journal.jsonl")
-        if fm.fileExists(atPath: journalURL.path), trimTrailingPartialLine(at: journalURL) {
+        // 3. The writer always terminates rows. A torn last cell can still have all its commas.
+        if interrupted, trimTrailingPartialLine(at: journalURL) {
+            changedPaths.insert("journal.jsonl")
             actions.append("Trimmed truncated line in journal.jsonl")
         }
 
         for u in remaining where u.pathExtension.lowercased() == "csv" {
-            if trimTrailingPartialLine(at: u) {
-                actions.append("Trimmed partial trailing row in \(relativePath(u, from: root))")
+            let fn = u.lastPathComponent.lowercased()
+            let isDepth = fn.hasSuffix("_depth.csv") || fn.hasSuffix("_depth_confidence.csv")
+                || fn == "room_disparity.csv"
+            let binURL = isDepth ? u.deletingPathExtension().appendingPathExtension("bin") : nil
+            // Keep the entire index, including its last row, until we have the corresponding data.
+            if let binURL, !BundleFile.isRegular(binURL) { continue }
+            if interrupted, trimTrailingPartialLine(at: u) {
+                let path = relativePath(u, from: root)
+                changedPaths.insert(path)
+                actions.append("Trimmed partial trailing row in \(path)")
             }
-        }
 
-        // 4. Prune `*_depth.csv` and `*_depth_confidence.csv` rows where `offset + bytes > binSize`.
-        for u in remaining {
-            let fn = u.lastPathComponent
-            guard fn.hasSuffix("_depth.csv") || fn.hasSuffix("_depth_confidence.csv") else { continue }
-            let binURL = u.deletingPathExtension().appendingPathExtension("bin")
+            // 4. A known binary length is independent evidence of an out-of-range depth row.
+            guard let binURL else { continue }
             let pruned = pruneOrphanDepthRows(csvURL: u, binURL: binURL)
             if pruned > 0 {
-                actions.append("Pruned \(pruned) orphan row\(pruned == 1 ? "" : "s") from \(relativePath(u, from: root))")
+                let path = relativePath(u, from: root)
+                changedPaths.insert(path)
+                actions.append("Pruned \(pruned) orphan row\(pruned == 1 ? "" : "s") from \(path)")
             }
         }
 
         // 5. Repair truncated WAV headers (only valid or repaired RIFF/WAVE files with audio data count).
         var validAudioCount = 0
         for u in remaining where u.pathExtension.lowercased() == "wav" {
-            let repaired: Bool
             do {
-                repaired = try StreamingWAVWriter.repairWAVHeader(at: u)
-                if repaired {
-                    actions.append("Repaired WAV header in \(relativePath(u, from: root))")
+                if interrupted, try StreamingWAVWriter.repairWAVHeader(at: u) {
+                    let path = relativePath(u, from: root)
+                    changedPaths.insert(path)
+                    actions.append("Repaired WAV header in \(path)")
                 }
             } catch {
                 AppLogger.warn("recovery", "WAV repair failed for \(u.lastPathComponent): \(error.localizedDescription)")
@@ -208,7 +240,7 @@ enum TakeRecovery {
             let asset = AVURLAsset(url: u, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
             do {
                 let (isPlayable, dur) = try await asset.load(.isPlayable, .duration)
-                let secs = dur.isNumeric && dur.seconds.isFinite ? dur.seconds : 0
+                let secs = dur.isNumeric ? (SafeNumber.double(dur.seconds, in: SafeNumber.secondsRange) ?? 0) : 0
                 if isPlayable && secs > 0 {
                     playableMovs.append((u, secs))
                 } else {
@@ -239,6 +271,18 @@ enum TakeRecovery {
             playable = validAudioCount > 0 || hasOtherMedia
         }
 
+        // A retry cannot tell which files were already repaired before a metadata write failed.
+        let manifestURL = bundleURL.appending(path: ManifestEngine.filename)
+        let manifest = SafeJSON.readDecodable(ManifestEngine.Document.self, from: manifestURL)
+        let listedPaths = Set(manifest?.files.map(\.path) ?? [])
+        func removeStaleManifest() {
+            if !listedPaths.isDisjoint(with: changedPaths),
+               BundleFile.isRegular(manifestURL, maxBytes: SafeJSON.maxReadBytes),
+               (try? fm.removeItem(at: manifestURL)) != nil {
+                actions.append("Removed stale \(ManifestEngine.filename)")
+            }
+        }
+
         // 7. Reconstruct / update `info.json` (strictly keeping `format: "witness"`, `version: 2`).
         if infoWasCorrupt {
             var backupURL = bundleURL.appending(path: "info.json.corrupt.bak")
@@ -249,18 +293,17 @@ enum TakeRecovery {
             }
             do {
                 try fm.copyItem(at: infoURL, to: backupURL)
+                changedPaths.insert(backupURL.lastPathComponent)
                 actions.append("Backed up corrupt info.json to \(backupURL.lastPathComponent)")
             } catch {
                 AppLogger.error("recovery", "failed to back up corrupt info.json for \(name): \(error.localizedDescription)")
+                removeStaleManifest()
                 return nil
             }
         }
-        let journalEntries = TakeJournal.readEntries(at: journalURL)
-        let beginFields = journalEntries.first(where: { $0.event == .begin })?.fields ?? [:]
-
         info["format"] = "witness"
         info["version"] = 2
-        info["schema_minor"] = 1
+        info["schema_minor"] = BundleLibrary.schemaMinor
         info["app_version"] = "2.0"
         if info["bundle_id"] == nil {
             info["bundle_id"] = beginFields["bundle_id"] ?? UUID().uuidString
@@ -354,122 +397,129 @@ enum TakeRecovery {
         }
         info["health_issues"] = existingIssues
 
-        guard SafeJSON.write(info, to: infoURL) else {
-            AppLogger.error("recovery", "failed to write info.json for \(name); leaving journal uncommitted for retry")
-            return nil
+        if !(originalInfo as NSDictionary).isEqual(to: info) {
+            guard SafeJSON.write(info, to: infoURL) else {
+                AppLogger.error("recovery", "failed to write info.json for \(name); leaving journal uncommitted for retry")
+                removeStaleManifest()
+                return nil
+            }
+            changedPaths.insert("info.json")
+            actions.append(infoWasCorrupt ? "Rebuilt corrupt info.json (version 2)" : (hadInfo ? "Updated info.json (recovered=true)" : "Rebuilt missing info.json (version 2)"))
         }
-        actions.append(infoWasCorrupt ? "Rebuilt corrupt info.json (version 2)" : (hadInfo ? "Updated info.json (recovered=true)" : "Rebuilt missing info.json (version 2)"))
 
         // 8. Close out `journal.jsonl` with a `committed` marker so we don't re-recover on every launch.
-        if fm.fileExists(atPath: journalURL.path), !TakeJournal.isCommitted(bundleURL: bundleURL) {
+        let keepEmptyLog = !interrupted && listedPaths.contains("journal.jsonl") && listedPaths.isDisjoint(with: changedPaths)
+        if BundleFile.isRegular(journalURL, minBytes: keepEmptyLog ? 1 : 0, maxBytes: TakeJournal.maxReadBytes),
+           !TakeJournal.isCommitted(bundleURL: bundleURL) {
+            func journalSize() -> Int64? {
+                (try? fm.attributesOfItem(atPath: journalURL.path)[.size] as? NSNumber)?.int64Value
+            }
+            let oldSize = journalSize()
             if let j = try? TakeJournal(bundleURL: bundleURL, append: true) {
                 await j.commitAndClose(fields: ["recovered": true, "playable": playable])
-                actions.append("Committed recovery entry to journal.jsonl")
+                if let oldSize, let newSize = journalSize(), newSize > oldSize {
+                    changedPaths.insert("journal.jsonl")
+                    actions.append("Committed recovery entry to journal.jsonl")
+                }
             }
         }
 
-        // 9. Remove any stale manifest invalidated by recovery edits.
-        let manifestURL = bundleURL.appending(path: ManifestEngine.filename)
-        if fm.fileExists(atPath: manifestURL.path) {
-            if (try? fm.removeItem(at: manifestURL)) != nil {
-                actions.append("Removed stale \(ManifestEngine.filename)")
-            }
-        }
+        // 9. Keep the original checksums if only unlisted paths changed.
+        removeStaleManifest()
 
         AppLogger.info("recovery", "recovered \(name): playable=\(playable), actions=\(actions.joined(separator: " | "))")
         return RecoveryReport(bundleName: name, actions: actions, playable: playable)
     }
 
-    /// Truncates any trailing bytes after the last `\n` (0x0A). Returns `true` if the file was modified.
+    /// For interrupted writes only. Keep the last LF, CRLF or CR and every byte before it.
     @discardableResult
     static func trimTrailingPartialLine(at url: URL) -> Bool {
-        guard let h = try? FileHandle(forUpdating: url) else { return false }
+        let limit = url.pathExtension.lowercased() == "jsonl" ? TakeJournal.maxReadBytes : nil
+        guard let h = try? BundleFile.openRegular(url, flags: O_RDWR, maxBytes: limit) else { return false }
         defer { try? h.close() }
         guard let size = try? h.seekToEnd(), size > 0 else { return false }
 
-        // Fast check: last byte is already `\n`.
+        func isTerminator(_ byte: UInt8) -> Bool { byte == 0x0A || byte == 0x0D }
         guard (try? h.seek(toOffset: size - 1)) != nil,
               let tail = try? h.read(upToCount: 1),
               let lastByte = tail.first else { return false }
-        if lastByte == 0x0A { return false }
+        if isTerminator(lastByte) { return false }
 
-        // Scan backward in 64 KB blocks to find the last `\n`.
+        // Scan backward in 64 KB blocks. A short read gives no safe truncation point.
         let blockSize: UInt64 = 65_536
         var cursor = size
+        var newSize: UInt64 = 0
         while cursor > 0 {
             let readLen = min(blockSize, cursor)
             let start = cursor - readLen
             guard (try? h.seek(toOffset: start)) != nil,
-                  let chunk = try? h.read(upToCount: Int(readLen)) else { return false }
-            if let idx = chunk.lastIndex(of: 0x0A) {
-                let newSize = start + UInt64(idx - chunk.startIndex) + 1
-                do {
-                    try h.truncate(atOffset: newSize)
-                    try h.synchronize()
-                    return true
-                } catch {
-                    return false
-                }
+                  let chunk = try? h.read(upToCount: Int(readLen)), chunk.count == readLen else { return false }
+            if let idx = chunk.lastIndex(where: isTerminator) {
+                newSize = start + UInt64(idx - chunk.startIndex) + 1
+                break
             }
             cursor = start
         }
 
-        // No newline anywhere in the file: truncate to 0.
-        do {
-            try h.truncate(atOffset: 0)
-            try h.synchronize()
-            return true
-        } catch {
-            return false
+        if limit != nil {
+            // Unlike a CSV cell, a complete JSON record is recognizable without the separator.
+            // TakeJournal supplies the missing LF when it reopens the log for append.
+            guard (try? h.seek(toOffset: newSize)) != nil,
+                  let record = try? h.read(upToCount: Int(size - newSize)), record.count == size - newSize,
+                  (try? JSONSerialization.jsonObject(with: record)) == nil else { return false }
         }
+        guard (try? h.truncate(atOffset: newSize)) != nil else { return false }
+        try? h.synchronize()
+        return true
     }
 
-    /// Removes rows in a 7-column `*_depth.csv` whose `offset + bytes` exceeds `binURL`'s size (or are malformed).
+    /// Removes only rows whose `offset + bytes` exceeds the known length of the companion binary.
     /// Returns the number of pruned rows.
     @discardableResult
     static func pruneOrphanDepthRows(csvURL: URL, binURL: URL) -> Int {
+        guard BundleFile.isRegular(csvURL) else { return 0 }
         let fm = FileManager.default
         let binSize: Int64
         do {
             let attrs = try fm.attributesOfItem(atPath: binURL.path)
+            guard attrs[.type] as? FileAttributeType == .typeRegular else { return 0 }
             guard let sz = (attrs[.size] as? NSNumber)?.int64Value else {
                 AppLogger.warn("recovery", "missing size attribute for \(binURL.lastPathComponent); skipping depth CSV prune")
                 return 0
             }
             binSize = sz
         } catch {
-            if SafeJSON.isNoSuchFile(error) {
-                binSize = 0
-            } else {
+            if !SafeJSON.isNoSuchFile(error) {
                 AppLogger.warn("recovery", "stat failed for \(binURL.lastPathComponent): \(error.localizedDescription); skipping depth CSV prune")
-                return 0
             }
+            return 0
         }
-        guard let text = try? String(contentsOf: csvURL, encoding: .utf8), !text.isEmpty else { return 0 }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
-        guard let header = lines.first else { return 0 }
+        guard let text = BundleFile.readUTF8(csvURL), !text.isEmpty else { return 0 }
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard let header = lines.first?.split(separator: ",", omittingEmptySubsequences: false),
+              header.count == 7, header[2] == "offset", header[3] == "bytes" else { return 0 }
 
-        var kept: [Substring] = [header]
+        // Copy untouched spans, including blank lines and the original terminator of each row.
+        // Swift treats CRLF as one Character, so advancing once skips the whole separator.
+        var kept = ""
+        var start = text.startIndex
         var pruned = 0
         for line in lines.dropFirst() {
             let cols = line.split(separator: ",", omittingEmptySubsequences: false)
             guard cols.count == 7,
                   let offset = Int64(cols[2]), offset >= 0,
-                  let bytes = Int64(cols[3]), bytes >= 4 else {
-                pruned += 1
-                continue
-            }
+                  let bytes = Int64(cols[3]), bytes >= 0 else { continue }
             let (end, overflow) = offset.addingReportingOverflow(bytes)
             if overflow || end > binSize {
+                kept.append(contentsOf: text[start..<line.startIndex])
+                start = line.endIndex == text.endIndex ? text.endIndex : text.index(after: line.endIndex)
                 pruned += 1
-            } else {
-                kept.append(line)
             }
         }
         guard pruned > 0 else { return 0 }
-        let rebuilt = kept.joined(separator: "\n") + "\n"
+        kept.append(contentsOf: text[start...])
         do {
-            try Data(rebuilt.utf8).write(to: csvURL, options: .atomic)
+            try Data(kept.utf8).write(to: csvURL, options: .atomic)
         } catch {
             AppLogger.warn("recovery", "failed to rewrite pruned \(csvURL.lastPathComponent): \(error.localizedDescription)")
             return 0
@@ -485,9 +535,11 @@ enum TakeRecovery {
             let name = u.lastPathComponent
             // Skip macOS metadata / exFAT AppleDouble sidecars while retaining hidden `.part` files for cleanup.
             if name == ".DS_Store" || name.hasPrefix("._") { continue }
-            guard let vals = try? u.resourceValues(forKeys: keySet),
-                  vals.isSymbolicLink != true,
-                  vals.isRegularFile == true else { continue }
+            guard let vals = try? u.resourceValues(forKeys: keySet), vals.isSymbolicLink != true else {
+                e.skipDescendants()
+                continue
+            }
+            guard vals.isRegularFile == true else { continue }
             out.append(u)
         }
         return out

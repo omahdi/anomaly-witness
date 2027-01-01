@@ -331,16 +331,16 @@ final class DropTracker: @unchecked Sendable {
 
     /// Reads `drops.csv` back into `[DropEvent]`.
     static func readCSV(at url: URL) -> [DropEvent] {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        guard let text = BundleFile.readUTF8(url) else { return [] }
         var out: [DropEvent] = []
         for line in text.split(whereSeparator: \.isNewline).dropFirst() {
             let c = line.split(separator: ",", omittingEmptySubsequences: false)
             guard c.count == 8,
-                  let tHost = Double(c[1]),
-                  let tRaw = Double(c[2]),
-                  let seq = Int(c[3]),
+                  let tHost = Double(c[1]), tHost.isFinite,
+                  let tRaw = Double(c[2]), tRaw.isFinite,
+                  let seq = Int(c[3]), SafeNumber.countRange.contains(seq),
                   let kind = DropEvent.Kind(rawValue: String(c[4])),
-                  let gap = Int(c[7]) else { continue }
+                  let gap = Int(c[7]), SafeNumber.countRange.contains(gap) else { continue }
             out.append(DropEvent(
                 stream: String(c[0]),
                 tHost: tHost,

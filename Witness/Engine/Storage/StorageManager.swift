@@ -33,6 +33,11 @@ final class StorageManager: NSObject, @unchecked Sendable {
         var name: String
         var bookmarkData: Data
         var lastMeasuredMBps: Double?
+
+        var slowWriteSpeedMBps: Int? {
+            guard let mbps = lastMeasuredMBps, (0..<120).contains(mbps) else { return nil }
+            return Int(mbps)
+        }
     }
 
     static let internalID = "internal"
@@ -145,13 +150,107 @@ final class StorageManager: NSObject, @unchecked Sendable {
         #endif
     }
 
+    /// Even the plain free space must comfortably clear the warning and stop thresholds.
+    struct CapacityPolicy: Sendable {
+        static let refreshInterval = 10.0
+        static let jumpBytes: Int64 = 250_000_000
+        let bytesPerSecond: Double
+        let stopBytes: Double
+
+        func allowsEstimate(free: Int64, standard: Int64) -> Bool {
+            // Library warns at 5 GB. Allow one jump or a full refresh interval of writes.
+            let margin = max(Double(Self.jumpBytes), Self.refreshInterval * bytesPerSecond)
+            return free >= standard && Double(standard) > max(5_000_000_000, stopBytes) + margin
+        }
+    }
+
+    struct CapacitySample: Sendable {
+        enum Source: Sendable {
+            case exact
+            case estimate(standard: Int64)
+            case fallback
+        }
+
+        let free: Int64
+        let total: Int64
+        let source: Source
+        var sampledAt = ClockSync.hostTimeNow()
+        var reference: (volume: String, standard: Int64, important: Int64, time: Double)?
+
+        var estimatedStandard: Int64? {
+            guard case .estimate(let standard) = source else { return nil }
+            return standard
+        }
+
+        var canTriggerStorageStop: Bool {
+            guard case .exact = source else { return false }
+            return total > 0
+        }
+
+        /// Over the 10 s window, the display error tracks changes in what the system
+        /// considers purgeable. Capping cumulative gains can only lower the estimate.
+        /// The next exact read corrects it; storage protection uses exact readings only.
+        static func estimatedFree(important: Int64, standard: Int64, current: Int64) -> Int64 {
+            let delta = min(current - standard, CapacityPolicy.jumpBytes)
+            let (value, overflow) = important.addingReportingOverflow(delta)
+            return overflow ? .max : max(0, value)
+        }
+
+        /// Nil means the caller must query important usage now, including on missing identity.
+        func estimateIfSafe(
+            standard: Int64, total: Int64, volume: String?, now: Double, policy: CapacityPolicy
+        ) -> Self? {
+            guard let reference, volume == reference.volume, total == self.total, standard > 0,
+                  now >= sampledAt, now >= reference.time, now - reference.time < CapacityPolicy.refreshInterval else { return nil }
+            let change = abs(standard - (estimatedStandard ?? reference.standard))
+            guard change <= CapacityPolicy.jumpBytes else { return nil }
+            let estimate = Self.estimatedFree(
+                important: reference.important, standard: reference.standard, current: standard
+            )
+            guard estimate <= total, policy.allowsEstimate(free: estimate, standard: standard) else { return nil }
+            return Self(
+                free: estimate, total: total, source: .estimate(standard: standard), sampledAt: now, reference: reference
+            )
+        }
+    }
+
+    /// External drives and forced samples pass no previous reading. An incomplete
+    /// cheap read also takes the original exact path, including device discovery.
+    static func telemetryCapacity(of url: URL, previous: CapacitySample?, policy: CapacityPolicy) -> CapacitySample {
+        #if targetEnvironment(simulator)
+        if UserDefaults.standard.object(forKey: "free") != nil { return capacity(of: url) }
+        #endif
+        if let previous, let ref = previous.reference,
+           policy.allowsEstimate(free: ref.important, standard: ref.standard),
+           ClockSync.hostTimeNow() - ref.time < CapacityPolicy.refreshInterval {
+            var fresh = url
+            fresh.removeAllCachedResourceValues()
+            if let values = try? fresh.resourceValues(forKeys: [
+                .volumeAvailableCapacityKey, .volumeTotalCapacityKey, .volumeUUIDStringKey
+            ]), let standard = values.volumeAvailableCapacity, let total = values.volumeTotalCapacity,
+               let estimate = previous.estimateIfSafe(
+                    standard: Int64(standard), total: Int64(total), volume: values.volumeUUIDString,
+                    now: ClockSync.hostTimeNow(), policy: policy
+               ) {
+                return estimate
+            }
+        }
+        return capacity(of: url)
+    }
+
+    static func availableBytes(important: Int64?, standard: Int64?) -> Int64 {
+        if let important, important > 0 { return important }
+        return standard ?? important ?? 0
+    }
+
     /// Queries volume capacities for `url`, returning `nil` if the query fails completely.
-    static func capacityOrNil(of url: URL) -> (free: Int64, total: Int64)? {
+    static func capacityOrNil(of url: URL) -> CapacitySample? {
         #if targetEnvironment(simulator)
         if let override = UserDefaults.standard.string(forKey: "free").flatMap(Int64.init), override >= 0 {
-            return (override, max(override, 512_000_000_000))
+            return CapacitySample(free: override, total: max(override, 512_000_000_000), source: .exact)
         }
         #endif
+        let now = ClockSync.hostTimeNow()
         let keys: Set<URLResourceKey> = [
             .volumeAvailableCapacityForImportantUsageKey,
             .volumeAvailableCapacityKey,
@@ -168,11 +267,7 @@ final class StorageManager: NSObject, @unchecked Sendable {
         // while `volumeAvailableCapacity` (or `AVExternalStorageDevice.freeSize`) is non-zero.
         let important = vals.volumeAvailableCapacityForImportantUsage
         let standard = vals.volumeAvailableCapacity.map(Int64.init)
-        var free: Int64 = {
-            if let important, important > 0 { return important }
-            if let standard, standard > 0 { return standard }
-            return standard ?? important ?? 0
-        }()
+        var free = availableBytes(important: important, standard: standard)
         var total = Int64(vals.volumeTotalCapacity ?? 0)
 
         if free <= 0 || total <= 0 {
@@ -189,17 +284,26 @@ final class StorageManager: NSObject, @unchecked Sendable {
                 }
             }
         }
-        return (max(0, free), max(0, total))
+        var sample = CapacitySample(free: max(0, free), total: max(0, total), source: .exact, sampledAt: now)
+        if let important, important > 0, let standard, standard > 0, let volume = vals.volumeUUIDString,
+           !volume.isEmpty, let size = vals.volumeTotalCapacity, size > 0 {
+            sample.reference = (volume, standard, important, now)
+        }
+        return sample
     }
 
-    /// Queries volume capacities for `url` (returns `(0, 0)` when unavailable; prefer `capacityOrNil(of:)` to detect query failures).
-    static func capacity(of url: URL) -> (free: Int64, total: Int64) {
-        capacityOrNil(of: url) ?? (0, 0)
+    /// Always exact. Recording preflight and the storage list must never use an estimate.
+    static func capacity(of url: URL) -> CapacitySample {
+        capacityOrNil(of: url) ?? CapacitySample(free: 0, total: 0, source: .fallback)
     }
 
     /// Rebuilds the list of available `StorageTarget`s (internal + bookmarked folders + AVExternalStorageDevice telemetry).
     @discardableResult
     func refreshTargets() -> [StorageTarget] {
+        refreshTargetsAndCapacity().targets
+    }
+
+    func refreshTargetsAndCapacity() -> (targets: [StorageTarget], internalCapacity: CapacitySample) {
         let fm = FileManager.default
         try? fm.createDirectory(at: internalRoot, withIntermediateDirectories: true)
         let intCap = Self.capacity(of: internalRoot)
@@ -306,8 +410,8 @@ final class StorageManager: NSObject, @unchecked Sendable {
                 }
             }
 
-            if let mbps = bm.lastMeasuredMBps, mbps < 120 {
-                warnings.append("Slow for ProRes (\(Int(mbps)) MB/s)")
+            if let mbps = bm.slowWriteSpeedMBps {
+                warnings.append("Slow for ProRes (\(mbps) MB/s)")
             }
 
             targets.append(StorageTarget(
@@ -357,7 +461,7 @@ final class StorageManager: NSObject, @unchecked Sendable {
         if let mergedToPersist {
             persistBookmarks(mergedToPersist)
         }
-        return targets
+        return (targets, intCap)
     }
 
     private struct AVDeviceInfo {
@@ -610,7 +714,7 @@ final class StorageManager: NSObject, @unchecked Sendable {
                 } else {
                     manifestSnapshot = nil
                 }
-                let totalBytes = max(Int64(1), srcFiles.reduce(Int64(0)) { $0 + ($1.size ?? 0) })
+                let totalBytes = max(1, Int64(SafeNumber.sum(srcFiles.lazy.map { Int(clamping: $0.size ?? 0) })))
 
                 // Choose collision-free destination folder name.
                 let baseStem = bundleURL.deletingPathExtension().lastPathComponent
@@ -704,7 +808,7 @@ final class StorageManager: NSObject, @unchecked Sendable {
                     let doc = ManifestEngine.Document(
                         schema: 1,
                         created_at: SafeJSON.isoString(),
-                        total_bytes: expectedHashes.reduce(0) { $0 + $1.bytes },
+                        total_bytes: Int64(SafeNumber.sum(expectedHashes.lazy.map { Int(clamping: $0.bytes) })),
                         files: expectedHashes.map { ManifestEngine.FileEntry(path: $0.rel, bytes: $0.bytes, sha256: $0.sha) }
                     )
                     try SafeJSON.writeEncodable(doc, to: staging.appending(path: ManifestEngine.filename))

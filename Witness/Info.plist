@@ -83,20 +83,19 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_witness._tcp</string>
-		<string>_http._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>To film your shot, scan rooms, objects, and faces in 3D, and capture lighting probes.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>To offload recordings and load scripts directly with your computer over local Wi-Fi.</string>
+	<string>To copy recordings to your computer, and load scripts from it, over your Wi-Fi when you start Send to Mac.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>To put the sun where it really stood and record compass heading.</string>
+	<string>Witness uses your location to work out where the sun was for your shot. It saves your coordinates, altitude and compass heading in the recording.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>To record multi-mic audio, room tone, and acoustic sync for your shot.</string>
+	<string>To record sound with your shot, keep it in sync with the picture, and follow your voice in the teleprompter.</string>
 	<key>NSMotionUsageDescription</key>
-	<string>To log camera motion and barometric height while you film.</string>
+	<string>To record camera movement, air pressure and height while you film.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>To save exported videos and plates to Photos.</string>
+	<string>To save videos you export, or a copy of each take, to Photos.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>To follow your voice through your script on-device.</string>
 	<key>UIFileSharingEnabled</key>

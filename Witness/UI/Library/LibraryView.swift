@@ -16,6 +16,8 @@ struct LibraryView: View {
     @State private var prompt = RecordingPromptState()
     @State private var confirmsDeleteEmpty = false
     @State private var isDeletingEmpty = false
+    @State private var asksProjectName = false
+    @State private var projectName = ""
 
     #if DEBUG || targetEnvironment(simulator)
     @State private var isSeedingDemo = false
@@ -29,7 +31,30 @@ struct LibraryView: View {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var showsScripts: Bool { router.libraryFilter == .scripts }
+    private var showsProjects: Bool { router.librarySection == .projects }
+    private var showsScripts: Bool { !showsProjects && router.libraryFilter == .scripts }
+
+    private var isEmptyLibrary: Bool {
+        store.recordings.isEmpty && store.projectSummaries.isEmpty && store.scripts.isEmpty
+            && router.libraryFilter == .all
+    }
+
+    /// A search matches a project by its name or by any recording inside it.
+    private var shownProjects: [ProjectSummary] {
+        let tokens = searchTokens
+        guard !tokens.isEmpty else { return store.projectSummaries }
+        return store.projectSummaries.filter { summary in
+            tokens.allSatisfy { token in
+                summary.project.name.localizedCaseInsensitiveContains(token)
+                    || summary.recordings.contains { matches(token, $0) }
+            }
+        }
+    }
+
+    private var searchPrompt: String {
+        if showsProjects { return "Search projects" }
+        return showsScripts ? "Search scripts" : "Search recordings"
+    }
 
     private var emptyCount: Int {
         store.recordings.reduce(0) { $0 + (BundleLibrary.isEmptyBundle($1) ? 1 : 0) }
@@ -54,19 +79,26 @@ struct LibraryView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaBar(edge: .top, spacing: 0) {
                 // Any filter but All keeps its way back, even with nothing to show.
-                if !store.recordings.isEmpty || !store.scripts.isEmpty || router.libraryFilter != .all {
+                if !showsProjects, !store.recordings.isEmpty || !store.scripts.isEmpty || router.libraryFilter != .all {
                     filterBar
                 }
             }
             .overlay(alignment: .top) { LibraryToast(store: store) }
             .navigationTitle("Library")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, prompt: Text(showsScripts ? "Search scripts" : "Search recordings"))
+            .searchable(text: $query, prompt: Text(searchPrompt))
             .toolbar { toolbarContent }
             .modifier(RecordingPrompts(store: store, state: $prompt))
             .alert("Delete Empty Recordings?", isPresented: $confirmsDeleteEmpty) {
                 Button("Delete", role: .destructive) { deleteEmpty() }
                 Button("Cancel", role: .cancel) {}
+            }
+            .alert("New Project", isPresented: $asksProjectName) {
+                TextField("Name", text: $projectName)
+                    .textInputAutocapitalization(.words)
+                    .accessibilityIdentifier("library.new_project.name")
+                Button("Cancel", role: .cancel) {}
+                Button("Create") { createProject() }
             }
             .task {
                 store.backend?.refreshStorageTargets()
@@ -91,13 +123,15 @@ struct LibraryView: View {
             }
             .accessibilityIdentifier("library.close")
         }
-        if showsScripts {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Manage") { router.openScripts() }
-                    .accessibilityLabel("Manage Scripts")
-                    .accessibilityIdentifier("library.scripts.manage")
+        if !isEmptyLibrary {
+            ToolbarItem(placement: .principal) {
+                Picker("Show", selection: $router.librarySection.animation(WT.motion(WT.quick, reduce: reduceMotion))) {
+                    ForEach(LibrarySection.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityIdentifier("library.section")
             }
-            ToolbarSpacer(.fixed, placement: .topBarTrailing)
         }
         ToolbarItem(placement: .topBarTrailing) {
             moreMenu
@@ -108,7 +142,15 @@ struct LibraryView: View {
         let empties = emptyCount
 
         return Menu {
-            if !showsScripts {
+            if showsProjects {
+                Button("New Project", systemImage: "plus") {
+                    projectName = ""
+                    asksProjectName = true
+                }
+                .accessibilityIdentifier("library.new_project")
+            }
+
+            if !showsProjects, !showsScripts {
                 Picker("View As", selection: $showsList.animation(WT.motion(WT.quick, reduce: reduceMotion))) {
                     Label("Grid", systemImage: "square.grid.2x2").tag(false)
                     Label("List", systemImage: "list.bullet").tag(true)
@@ -116,19 +158,21 @@ struct LibraryView: View {
                 .pickerStyle(.inline)
             }
 
-            Picker("Show Only", systemImage: "line.3.horizontal.decrease", selection: $refinement) {
-                ForEach(LibraryRefinement.allCases) { item in
-                    Text(item.label).tag(item)
+            if !showsProjects {
+                Picker("Show Only", systemImage: "line.3.horizontal.decrease", selection: $refinement) {
+                    ForEach(LibraryRefinement.allCases) { item in
+                        Text(item.label).tag(item)
+                    }
                 }
+                .pickerStyle(.menu)
             }
-            .pickerStyle(.menu)
 
             if store.storageTargets.count > 1 {
                 storageMenu
             }
 
             Section {
-                Button("Scripts", systemImage: "text.alignleft") {
+                Button(showsScripts ? "Manage Scripts" : "Scripts", systemImage: "text.alignleft") {
                     router.openScripts()
                 }
                 .accessibilityIdentifier("library.open_scripts")
@@ -220,10 +264,35 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var content: some View {
-        if showsScripts {
+        if showsProjects {
+            projectsContent
+        } else if showsScripts {
             scriptsContent
         } else {
             recordingsContent(shownRecordings)
+        }
+    }
+
+    @ViewBuilder
+    private var projectsContent: some View {
+        let shown = shownProjects
+        if !shown.isEmpty {
+            ProjectList(store: store, router: router, summaries: shown) { notices }
+        } else if !trimmedQuery.isEmpty {
+            noMatches
+        } else if store.isLoadingLibrary {
+            ProgressView()
+                .accessibilityLabel("Loading projects")
+        } else {
+            emptyLibrary
+        }
+    }
+
+    private func createProject() {
+        let name = projectName
+        Task {
+            guard let project = await store.backend?.createProject(name: name) else { return }
+            router.openProject(project.id)
         }
     }
 
@@ -246,34 +315,17 @@ struct LibraryView: View {
         }
     }
 
-    private var gridColumns: [GridItem] {
-        let gap: CGFloat = 14
-        if dynamicTypeSize.isAccessibilitySize {
-            return [GridItem(.flexible(), spacing: gap)]
-        }
-        // Two big posters in portrait, three or four in landscape.
-        let minimum: CGFloat = verticalSizeClass == .compact ? 190 : 150
-        return [GridItem(.adaptive(minimum: minimum, maximum: 320), spacing: gap, alignment: .top)]
-    }
-
     private func grid(_ shown: [RecordingBundle]) -> some View {
         ScrollView {
             VStack(spacing: 14) {
                 notices
 
-                LazyVGrid(columns: gridColumns, spacing: 20) {
+                LazyVGrid(
+                    columns: PosterCard.columns(dynamicTypeSize: dynamicTypeSize, verticalSizeClass: verticalSizeClass),
+                    spacing: 20
+                ) {
                     ForEach(shown) { bundle in
-                        Button {
-                            router.pushTake(bundle)
-                        } label: {
-                            PosterCard(store: store, bundle: bundle)
-                        }
-                        .buttonStyle(WitnessPressStyle(pressedScale: 0.97))
-                        .contextMenu { actions(for: bundle) }
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(RecordingFacts(bundle, setup: store.setupMode).spoken)
-                        .accessibilityAddTraits(.isButton)
-                        .accessibilityIdentifier("library.card.\(bundle.name)")
+                        PosterButton(store: store, router: router, bundle: bundle, prompt: $prompt)
                     }
                 }
 
@@ -318,9 +370,9 @@ struct LibraryView: View {
             RecordingRow(store: store, bundle: bundle)
         }
         .buttonStyle(.plain)
-        .contextMenu { actions(for: bundle) }
+        .contextMenu { RecordingActions(store: store, router: router, bundle: bundle, prompt: $prompt) }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button(circleTitle(bundle), systemImage: circleSymbol(bundle)) { toggleCircle(bundle) }
+            CircleTakeButton(store: store, bundle: bundle)
                 .tint(.gray)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -525,7 +577,7 @@ struct LibraryView: View {
                         ScriptTakeTile(store: store, bundle: bundle)
                     }
                     .buttonStyle(WitnessPressStyle(pressedScale: 0.97))
-                    .contextMenu { actions(for: bundle) }
+                    .contextMenu { RecordingActions(store: store, router: router, bundle: bundle, prompt: $prompt) }
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(RecordingFacts(bundle, setup: store.setupMode).spoken)
                     .accessibilityAddTraits(.isButton)
@@ -604,7 +656,9 @@ struct LibraryView: View {
 
     private var emptyLibrary: some View {
         ContentUnavailableView {
-            Label("No recordings yet", systemImage: "film.stack")
+            Label(showsProjects ? "No projects yet" : "No recordings yet", systemImage: "film.stack")
+        } description: {
+            if showsProjects { Text("Your first take starts one.") }
         } actions: {
             Button("Start Recording") { router.activeSheet = nil }
                 .witnessProminent()
@@ -630,10 +684,10 @@ struct LibraryView: View {
                 Label(showsScripts ? "No matching scripts" : "No matching recordings", systemImage: "square.stack")
             }
         } actions: {
-            Button(showsScripts ? "Show All Scripts" : "Show All Recordings") {
+            Button(showsProjects ? "Show All Projects" : showsScripts ? "Show All Scripts" : "Show All Recordings") {
                 withAnimation(WT.motion(WT.quick, reduce: reduceMotion)) {
                     query = ""
-                    if !showsScripts { router.libraryFilter = .all }
+                    if !showsProjects, !showsScripts { router.libraryFilter = .all }
                     refinement = .none
                 }
             }
@@ -643,30 +697,6 @@ struct LibraryView: View {
     }
 
     // MARK: Actions
-
-    /// The same five actions for posters and rows.
-    @ViewBuilder
-    private func actions(for bundle: RecordingBundle) -> some View {
-        Button("Export", systemImage: "square.and.arrow.up") { router.openExport(bundle) }
-        Button("Send to Mac", systemImage: "laptopcomputer.and.iphone") { router.openOffload(bundle) }
-        Button(circleTitle(bundle), systemImage: circleSymbol(bundle)) { toggleCircle(bundle) }
-        Button("Rename", systemImage: "pencil") { prompt.rename(bundle, setup: store.setupMode) }
-        Divider()
-        Button("Delete", systemImage: "trash", role: .destructive) { prompt.deleting = bundle }
-    }
-
-    private func circleTitle(_ bundle: RecordingBundle) -> String {
-        bundle.flagged ? "Remove Circle" : "Circle Take"
-    }
-
-    private func circleSymbol(_ bundle: RecordingBundle) -> String {
-        bundle.flagged ? "star.slash" : "star"
-    }
-
-    private func toggleCircle(_ bundle: RecordingBundle) {
-        WT.hapticSelect()
-        Task { await store.backend?.toggleFlag(bundle) }
-    }
 
     private func deleteEmpty() {
         guard !isDeletingEmpty else { return }
@@ -685,7 +715,8 @@ struct LibraryView: View {
         leaveRoutes { route in
             switch route {
             case .take(let bundle), .files(let bundle): !ids.contains(bundle.id)
-            case .script: false
+            // A project page follows its own project.
+            case .script, .project: false
             }
         }
     }
@@ -769,9 +800,44 @@ private enum LibraryRefinement: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - Actions
+
+/// The same actions for posters, rows and script takes.
+struct RecordingActions: View {
+    let store: WitnessStore
+    let router: WitnessRouter
+    let bundle: RecordingBundle
+    @Binding var prompt: RecordingPromptState
+
+    var body: some View {
+        Button("Export", systemImage: "square.and.arrow.up") { router.openExport(bundle) }
+        Button("Send to Mac", systemImage: "laptopcomputer.and.iphone") { router.openOffload(bundle) }
+        CircleTakeButton(store: store, bundle: bundle)
+        Button("Rename", systemImage: "pencil") { prompt.rename(bundle, setup: store.setupMode) }
+        Button("Move to Project", systemImage: "rectangle.stack") { prompt.moving = bundle }
+        Divider()
+        Button("Delete", systemImage: "trash", role: .destructive) { prompt.deleting = bundle }
+    }
+}
+
+private struct CircleTakeButton: View {
+    let store: WitnessStore
+    let bundle: RecordingBundle
+
+    var body: some View {
+        Button(
+            bundle.flagged ? "Remove Circle" : "Circle Take",
+            systemImage: bundle.flagged ? "star.slash" : "star"
+        ) {
+            WT.hapticSelect()
+            Task { await store.backend?.toggleFlag(bundle) }
+        }
+    }
+}
+
 // MARK: - Facts shared by posters and rows
 
-private struct RecordingFacts {
+struct RecordingFacts {
     let bundle: RecordingBundle
     let title: String
 
@@ -799,15 +865,17 @@ private struct RecordingFacts {
         return length
     }
 
-    var day: String {
+    var day: String { Self.day(bundle.date) }
+
+    static func day(_ date: Date) -> String {
         let calendar = Calendar.current
-        if calendar.isDateInToday(bundle.date) {
-            return bundle.date.formatted(date: .omitted, time: .shortened)
+        if calendar.isDateInToday(date) {
+            return date.formatted(date: .omitted, time: .shortened)
         }
-        if calendar.isDate(bundle.date, equalTo: .now, toGranularity: .year) {
-            return bundle.date.formatted(.dateTime.month(.abbreviated).day())
+        if calendar.isDate(date, equalTo: .now, toGranularity: .year) {
+            return date.formatted(.dateTime.month(.abbreviated).day())
         }
-        return bundle.date.formatted(.dateTime.month(.abbreviated).day().year())
+        return date.formatted(.dateTime.month(.abbreviated).day().year())
     }
 
     var factLine: String {
@@ -889,9 +957,41 @@ private struct ScriptTakeTile: View {
 
 // MARK: - Poster
 
-private struct PosterCard: View {
+/// A poster that opens its take, in All recordings and on a project's page.
+struct PosterButton: View {
+    let store: WitnessStore
+    let router: WitnessRouter
+    let bundle: RecordingBundle
+    @Binding var prompt: RecordingPromptState
+
+    var body: some View {
+        Button {
+            router.pushTake(bundle)
+        } label: {
+            PosterCard(store: store, bundle: bundle)
+        }
+        .buttonStyle(WitnessPressStyle(pressedScale: 0.97))
+        .contextMenu { RecordingActions(store: store, router: router, bundle: bundle, prompt: $prompt) }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(RecordingFacts(bundle, setup: store.setupMode).spoken)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("library.card.\(bundle.name)")
+    }
+}
+
+struct PosterCard: View {
     let store: WitnessStore
     let bundle: RecordingBundle
+
+    static func columns(dynamicTypeSize: DynamicTypeSize, verticalSizeClass: UserInterfaceSizeClass?) -> [GridItem] {
+        let gap: CGFloat = 14
+        if dynamicTypeSize.isAccessibilitySize {
+            return [GridItem(.flexible(), spacing: gap)]
+        }
+        // Two big posters in portrait, three or four in landscape.
+        let minimum: CGFloat = verticalSizeClass == .compact ? 190 : 150
+        return [GridItem(.adaptive(minimum: minimum, maximum: 320), spacing: gap, alignment: .top)]
+    }
 
     var body: some View {
         let facts = RecordingFacts(bundle, setup: store.setupMode)
@@ -928,7 +1028,7 @@ private struct PosterCard: View {
 }
 
 /// Length and state over the bottom of a poster, on a soft scrim so they read over any picture.
-private struct PosterMarks: View {
+struct PosterMarks: View {
     let bundle: RecordingBundle
     let badge: String?
 
@@ -1019,7 +1119,7 @@ private struct RecordingRow: View {
 
 // MARK: - Picture
 
-private struct RecordingPicture<Marks: View>: View {
+struct RecordingPicture<Marks: View>: View {
     let store: WitnessStore
     let bundle: RecordingBundle
     let cornerRadius: CGFloat
@@ -1192,6 +1292,7 @@ private struct LibraryNotice: View {
 struct RecordingPromptState {
     var renaming: RecordingBundle?
     var deleting: RecordingBundle?
+    var moving: RecordingBundle?
     var name = ""
 
     mutating func rename(_ bundle: RecordingBundle, setup: AppSetupMode) {
@@ -1238,6 +1339,7 @@ struct RecordingPrompts: ViewModifier {
             } message: { bundle in
                 Text("This recording will be deleted from your \(bundle.isExternal ? "drive" : "iPhone").")
             }
+            .sheet(item: $state.moving) { ProjectMoveSheet(store: store, recording: $0) }
     }
 }
 

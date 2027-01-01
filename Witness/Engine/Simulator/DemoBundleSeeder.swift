@@ -614,27 +614,6 @@ enum StudioSceneRenderer {
         return out
     }
 
-    /// Generates realistic quiet room tone (optionally injecting a transient spike at `spikeAtS`).
-    static func makeRoomTone(sampleRate: Double = 48_000, duration: Double = 3.0, spikeAtS: Double? = nil, seed: UInt64 = 99) -> [Float] {
-        let n = Int(sampleRate * duration)
-        var rng = RNG(seed: seed)
-        var out = [Float](repeating: 0, count: n)
-        var lp: Float = 0
-        for i in 0..<n {
-            let t = Double(i) / sampleRate
-            let white = rng.nextSigned()
-            lp = lp * 0.94 + white * 0.06
-            // ~ -56 dBFS soft HVAC + subtle 60 Hz hum + faint hiss.
-            var s = lp * 0.0045 + white * 0.00045 + Float(sin(2 * .pi * 60.0 * t)) * 0.0003
-            if let sp = spikeAtS, abs(t - sp) < 0.06 {
-                let env = Float(exp(-pow((t - sp) / 0.02, 2)))
-                s += white * 0.035 * env // ~ +22 dB transient above floor
-            }
-            out[i] = s
-        }
-        return out
-    }
-
     /// Generates distinct dual-mic audio (front voice-like ~ -16 dBFS + optional chirp; back room ~ -38 dBFS).
     static func makeDualMicAudio(sampleRate: Double = 48_000, duration: Double = 3.0, chirpAtS: Double? = 0.45, seed: UInt64 = 7) -> (front: [Float], back: [Float]) {
         let n = Int(sampleRate * duration)
@@ -699,7 +678,7 @@ enum StudioSceneRenderer {
     }
 }
 
-/// Seeds 3 genuine, schema-valid `.witness` v2.1 demo bundles in Simulator `Documents/`.
+/// Seeds 3 genuine, schema-valid `.witness` v2.2 demo bundles in Simulator `Documents/`.
 /// Fast (< 3 s total) and idempotent (skips existing complete demo bundles unless `force == true`).
 actor DemoBundleSeeder {
     static let shared = DemoBundleSeeder()
@@ -865,7 +844,8 @@ actor DemoBundleSeeder {
                                           beatTimestamps: timestamps, capturedAt: date)
             try BundleLibrary.writeScriptSnapshot(snapshot, in: dir)
             var info: [String: Any] = [
-                "format": "witness", "version": 2, "schema_minor": 1, "app_version": "2.0",
+                "format": "witness", "version": 2, "schema_minor": BundleLibrary.schemaMinor, "app_version": "2.0",
+                "device_capabilities": Gear.simulatorProfile.deviceCapabilities(),
                 "bundle_id": UUID().uuidString, "date": SafeJSON.isoString(date), "mode": "Take",
                 "main": "phone front", "main_video": "take/face.mov", "parts": ["take"],
                 "seconds": seconds, "take_seconds": seconds, "health": "CLEAN",
@@ -930,13 +910,24 @@ actor DemoBundleSeeder {
         let need3 = force || !isComplete(u3)
         guard need1 || need2 || need3 else { return }
 
+        let projects = ProjectStore(documentsRoot: root)
+        let id = "44444444-0400-4000-8000-000000000004"
+        let saved = projects.list().first { $0.id == id }
+        let scene = saved ?? Project(
+            id: id, name: "Scene 4", createdAt: SafeJSON.parseBundleDate(from: demo2Name) ?? .now,
+            updatedAt: SafeJSON.parseBundleDate(from: demo1Name) ?? .now
+        )
+        if saved == nil, need1 || need2 {
+            do { try projects.save(scene) }
+            catch { AppLogger.warn("seeder", "Could not save the sample project.") }
+        }
         let t0 = CFAbsoluteTimeGetCurrent()
         await withTaskGroup(of: Void.self) { group in
             if need1 {
-                group.addTask { await buildStaged(at: u1, in: root) { await buildSC04AT2(at: $0) } }
+                group.addTask { await buildStaged(at: u1, in: root) { await buildSC04AT2(at: $0, project: scene) } }
             }
             if need2 {
-                group.addTask { await buildStaged(at: u2, in: root) { await buildSC04BT1(at: $0) } }
+                group.addTask { await buildStaged(at: u2, in: root) { await buildSC04BT1(at: $0, project: scene) } }
             }
             if need3 {
                 group.addTask { await buildStaged(at: u3, in: root) { await buildSC03CT4(at: $0) } }
@@ -947,7 +938,7 @@ actor DemoBundleSeeder {
 
     // MARK: - Bundle 1: SC04-A T2 (CLEAN, flagged, 4K 30 · Log 2, full Do-It-All)
 
-    private static func buildSC04AT2(at dir: URL) async {
+    private static func buildSC04AT2(at dir: URL, project: Project) async {
         let fm = FileManager.default
         try? fm.removeItem(at: dir)
         let takeDir = dir.appending(path: "take")
@@ -972,19 +963,10 @@ actor DemoBundleSeeder {
         let date = SafeJSON.parseBundleDate(from: demo1Name) ?? .now
         journal?.record(.begin, tHost: tScan, fields: ["bundle_id": bundleID, "mode": "Do It All", "main": "phone front"])
 
-        // Audio: front (with 1->6 kHz chirp at 0.45 s) + back + room_tone + ir_clap_01.
+        // Audio: front (with 1->6 kHz chirp at 0.45 s) + back + ir_clap_01.
         let (frontPCM, backPCM) = StudioSceneRenderer.makeDualMicAudio(sampleRate: 48_000, duration: 3.0, chirpAtS: 0.45, seed: 101)
         try? StreamingWAVWriter.writeWAV(url: audioDir.appending(path: "front.wav"), planar: [frontPCM], sampleRate: 48_000, bitDepth: 24)
         try? StreamingWAVWriter.writeWAV(url: audioDir.appending(path: "back.wav"), planar: [backPCM], sampleRate: 48_000, bitDepth: 24)
-
-        let rtPCM = StudioSceneRenderer.makeRoomTone(sampleRate: 48_000, duration: 2.5, spikeAtS: nil, seed: 202)
-        try? StreamingWAVWriter.writeWAV(url: audioDir.appending(path: "room_tone.wav"), planar: [rtPCM], sampleRate: 48_000, bitDepth: 24)
-        let rtAnalyzer = RoomToneAnalyzer(sampleRate: 48_000, targetSeconds: 15)
-        rtAnalyzer.process(rtPCM)
-        var rtSnap = rtAnalyzer.snapshot(phase: .done)
-        rtSnap.savedPath = "audio/room_tone.wav"
-        rtSnap.attachedBundleName = dir.deletingPathExtension().lastPathComponent
-        try? SafeJSON.writeEncodable(rtSnap, to: audioDir.appending(path: "room_tone.json"))
 
         let irPCM = StudioSceneRenderer.makeSyntheticIR(sampleRate: 48_000, rt60: 0.42, duration: 1.3, seed: 303)
         try? StreamingWAVWriter.writeWAV(url: audioDir.appending(path: "ir_clap_01.wav"), planar: [irPCM], sampleRate: 48_000, bitDepth: 24)
@@ -1161,7 +1143,10 @@ actor DemoBundleSeeder {
         SafeJSON.write(takeInfo, to: takeDir.appending(path: "info.json"))
 
         let rootInfo: [String: Any] = [
-            "format": "witness", "version": 2, "schema_minor": 1, "app_version": "2.0",
+            "format": "witness", "version": 2, "schema_minor": BundleLibrary.schemaMinor, "app_version": "2.0",
+            "device_capabilities": Gear.simulatorProfile.deviceCapabilities(),
+            "monitor_look": Setup.Screen(look: .customLUT, customLUT: BuiltInLook.filmic.filename).monitorLook(),
+            "project_id": project.id, "project_name": project.name,
             "bundle_id": bundleID, "main": "phone front", "main_video": "take/face.mov",
             "main_camera": "iPhone 18 Pro front camera", "main_lens": "",
             "mode": "Do It All", "wanted": "take", "format_summary": "4K 30 · Log 2",
@@ -1173,8 +1158,8 @@ actor DemoBundleSeeder {
             "phone": "iPhone 18 Pro", "system": "27.2", "heat": 0,
             "date": SafeJSON.isoString(date), "clock_offset_to_unix": date.timeIntervalSince1970 - tTake,
             "storage_kind": "internal", "is_simulated": true, "recovered": false, "unfinished": false,
-            "flagged": true, "notes": "Best take. Has room scan, light map, clean plate and room tone.",
-            "has_hdri": true, "has_room_tone": true, "has_ir": true, "has_clean_plate": true,
+            "flagged": true, "notes": "Best take. Has room scan, light map and clean plate.",
+            "has_hdri": true, "has_ir": true, "has_clean_plate": true,
             "has_survey": true, "has_object_scan": false, "has_room_plan": true, "has_face_scan": false,
             "slate": ["short_code": slate.shortCode, "scene": slate.scene, "shot": slate.shot, "take": slate.take, "roll": slate.roll],
             "sun": ["azimuth_deg": sun.azimuthDeg, "elevation_deg": sun.elevationDeg, "phase": sun.phase],
@@ -1248,7 +1233,7 @@ actor DemoBundleSeeder {
 
     // MARK: - Bundle 2: SC04-B T1 (WARN, Other camera, 4K 30 · Log, 1 exp shift + 1 room-tone spike)
 
-    private static func buildSC04BT1(at dir: URL) async {
+    private static func buildSC04BT1(at dir: URL, project: Project) async {
         let fm = FileManager.default
         try? fm.removeItem(at: dir)
         let takeDir = dir.appending(path: "take")
@@ -1272,18 +1257,29 @@ actor DemoBundleSeeder {
         try? StreamingWAVWriter.writeWAV(url: audioDir.appending(path: "back.wav"), planar: [backPCM], sampleRate: 48_000, bitDepth: 24)
         try? StreamingWAVWriter.writeWAV(url: audioDir.appending(path: "front.wav"), planar: [frontPCM], sampleRate: 48_000, bitDepth: 24)
 
-        // Room tone with 1 clear spike at 1.2 s!
-        let rtPCM = StudioSceneRenderer.makeRoomTone(sampleRate: 48_000, duration: 2.5, spikeAtS: 1.2, seed: 505)
-        try? StreamingWAVWriter.writeWAV(url: audioDir.appending(path: "room_tone.wav"), planar: [rtPCM], sampleRate: 48_000, bitDepth: 24)
-        let rtAnalyzer = RoomToneAnalyzer(sampleRate: 48_000, targetSeconds: 15)
-        rtAnalyzer.process(rtPCM)
-        var rtSnap = rtAnalyzer.snapshot(phase: .done)
-        if rtSnap.spikes.isEmpty {
-            rtSnap.spikes = [RoomToneSpike(atSeconds: 1.2, peakDBFS: -29.4, deltaAboveFloorDB: 18.2)]
-        } else if rtSnap.spikes.count > 1 {
-            rtSnap.spikes = [rtSnap.spikes[0]]
+        // Room tone was written by earlier versions; kept so old recordings stay covered.
+        var rng = StudioSceneRenderer.RNG(seed: 505)
+        var lp: Float = 0
+        var rtPCM = [Float](repeating: 0, count: 120_000)
+        for i in rtPCM.indices {
+            let t = Double(i) / 48_000
+            let white = rng.nextSigned()
+            lp = lp * 0.94 + white * 0.06
+            rtPCM[i] = lp * 0.0045 + white * 0.00045 + Float(sin(2 * .pi * 60 * t)) * 0.0003
+            if abs(t - 1.2) < 0.06 {
+                rtPCM[i] += white * 0.035 * Float(exp(-pow((t - 1.2) / 0.02, 2)))
+            }
         }
-        rtSnap.savedPath = "audio/room_tone.wav"
+        let rtSnap = RoomToneSnapshot(
+            phase: .done, elapsedSeconds: 2.5, noiseFloorDBFS: -64.1, currentRMSDBFS: -63.9, peakDBFS: -28.9,
+            spikes: [RoomToneSpike(atSeconds: 1.2, peakDBFS: -28.9, deltaAboveFloorDB: 21.7)],
+            historyDB: [
+                -63.7, -64.1, -63.8, -63.6, -64.1, -63.9, -64, -64.4, -64.1, -63.5, -64, -42.5, -42.4,
+                -63.6, -64.3, -64.1, -63.6, -63.5, -63.9, -64.5, -64, -64.1, -63.8, -63.5, -63.9
+            ],
+            savedPath: "audio/room_tone.wav"
+        )
+        try? StreamingWAVWriter.writeWAV(url: audioDir.appending(path: "room_tone.wav"), planar: [rtPCM], sampleRate: 48_000, bitDepth: 24)
         try? SafeJSON.writeEncodable(rtSnap, to: audioDir.appending(path: "room_tone.json"))
 
         // Audio at 0:a:0 in take/room.mov for `other camera`!
@@ -1346,7 +1342,9 @@ actor DemoBundleSeeder {
         ], to: takeDir.appending(path: "info.json"))
 
         SafeJSON.write([
-            "format": "witness", "version": 2, "schema_minor": 1, "app_version": "2.0",
+            "format": "witness", "version": 2, "schema_minor": BundleLibrary.schemaMinor, "app_version": "2.0",
+            "device_capabilities": Gear.simulatorProfile.deviceCapabilities(),
+            "project_id": project.id, "project_name": project.name,
             "bundle_id": bundleID, "main": "other camera",
             "main_camera": "Sony a6700", "main_lens": "Sony 15mm f/1.4 G",
             "mode": "Other camera", "wanted": "take", "format_summary": "4K 30 · Log",
@@ -1458,7 +1456,8 @@ actor DemoBundleSeeder {
         ], to: takeDir.appending(path: "info.json"))
 
         SafeJSON.write([
-            "format": "witness", "version": 2, "schema_minor": 1, "app_version": "2.0",
+            "format": "witness", "version": 2, "schema_minor": BundleLibrary.schemaMinor, "app_version": "2.0",
+            "device_capabilities": Gear.simulatorProfile.deviceCapabilities(),
             "bundle_id": bundleID, "main": "phone front", "main_video": "take/face.mov",
             "main_camera": "iPhone 18 Pro front camera", "main_lens": "",
             "mode": "Dual", "wanted": "take", "format_summary": "4K 60 · HLG",
@@ -1470,7 +1469,7 @@ actor DemoBundleSeeder {
             "date": SafeJSON.isoString(date), "clock_offset_to_unix": date.timeIntervalSince1970 - tTake,
             "storage_kind": "internal", "is_simulated": true, "recovered": false, "unfinished": false,
             "flagged": false, "notes": "The front camera is complete. The room camera missed a few frames.",
-            "has_hdri": false, "has_room_tone": false, "has_ir": false, "has_clean_plate": false,
+            "has_hdri": false, "has_ir": false, "has_clean_plate": false,
             "has_survey": false, "has_object_scan": false, "has_room_plan": false, "has_face_scan": false,
             "slate": ["short_code": slate.shortCode, "scene": slate.scene, "shot": slate.shot, "take": slate.take, "roll": slate.roll],
         ], to: dir.appending(path: "info.json"))

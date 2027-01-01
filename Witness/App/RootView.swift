@@ -12,6 +12,7 @@ struct RootView: View {
     @State private var isCameraPausedForModal = false
     @State private var showStopAudioCloseConfirm = false
     @State private var setupBeforeOnboarding: AppSetupMode?
+    @State private var welcomeExit = WelcomeExit.none
     @Namespace private var libraryZoom
 
     private var shouldPresentPortraitControls: Bool {
@@ -37,8 +38,6 @@ struct RootView: View {
     }
 
     private var isAudioOnlyCaptureActive: Bool {
-        store.roomTone.phase == .countdown ||
-        store.roomTone.phase == .recording ||
         store.isRecordingWildTrack ||
         store.irSnapshot.phase == .armed ||
         store.irSnapshot.phase == .capturing ||
@@ -61,8 +60,7 @@ struct RootView: View {
     }
 
     private var isAudioStage: Bool {
-        store.mode == .audio ||
-        (store.mode == .doItAll && store.doItAll.active && store.doItAll.current == .roomTone)
+        store.mode == .audio
     }
 
     private var canHandleHardwareCapture: Bool {
@@ -73,36 +71,55 @@ struct RootView: View {
         router.pendingPresentation == nil &&
         router.activeSheet == nil &&
         router.activeCover == nil &&
-        !store.survey.active &&
+        (!store.survey.active || store.previzActive) &&
         !isAudioStage
+    }
+
+    /// Simulator-only: one new view on its own, for screenshots. Compiled out of Release.
+    @ViewBuilder private var debugGalleryOverlay: some View {
+        #if DEBUG || targetEnvironment(simulator)
+        if let name = router.debugGallery {
+            DebugGalleryView(name: name, store: store, router: router)
+        }
+        #endif
     }
 
     var body: some View {
         ZStack {
             WT.canvas.ignoresSafeArea()
 
-            if router.showOnboarding {
-                WelcomeView(store: store, router: router, initialStep: router.onboardingStep) {
-                    finishOnboarding()
-                }
-                .transition(.opacity)
-            } else if store.permissions.camera == .denied {
-                CameraRefusedView {
-                    router.openLibrary()
-                }
-                .transition(.opacity)
-            } else if store.permissions.camera == .undetermined {
-                WelcomeView(store: store, router: router, initialStep: .permissions) {
-                    hasStartedV2 = true
-                    UserDefaults.standard.set(true, forKey: "started")
-                    store.backend?.refreshPermissions()
-                }
-                .transition(.opacity)
-            } else {
-                MainViewfinderView(store: store, router: router)
+            // Welcome's shutter opens on a viewfinder that is already running, so both are here for a moment.
+            let showsWelcome = router.showOnboarding || store.permissions.camera == .undetermined || welcomeExit != .none
+            if !showsWelcome || welcomeExit == .opening {
+                if store.permissions.camera == .denied {
+                    CameraRefusedView {
+                        router.openLibrary()
+                    }
                     .transition(.opacity)
+                } else {
+                    MainViewfinderView(store: store, router: router)
+                        .transition(welcomeExit == .opening ? .identity : .opacity)
+                }
+            }
+            if showsWelcome {
+                WelcomeView(
+                    store: store,
+                    router: router,
+                    initialStep: router.showOnboarding ? router.onboardingStep : .permissions,
+                    exit: $welcomeExit
+                ) {
+                    if router.showOnboarding {
+                        finishOnboarding()
+                    } else {
+                        hasStartedV2 = true
+                        UserDefaults.standard.set(true, forKey: "started")
+                        store.backend?.refreshPermissions()
+                    }
+                }
+                .transition(.opacity)
             }
         }
+        .overlay { debugGalleryOverlay }
         .onCameraCaptureEvent(isEnabled: canHandleHardwareCapture, action: handleCameraCaptureEvent)
         // Portrait Controls. The picture stays interactive behind the medium sheet, so tap to focus still works.
         .sheet(isPresented: portraitControlsBinding, onDismiss: {
@@ -217,8 +234,8 @@ struct RootView: View {
     private func sheetContent(_ sheet: ActiveSheet) -> some View {
         switch sheet {
         case .tools:
-            ToolsMenuSheet(store: store, router: router)
-                .presentationDetents(halfSheetDetents)
+            AddSheet(store: store, router: router)
+                .presentationDetents(addSheetDetents)
                 .presentationDragIndicator(.visible)
         case .audio:
             AudioSheetView(store: store, router: router, attachTarget: store.appendTarget) {
@@ -278,6 +295,10 @@ struct RootView: View {
             }
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+        case .projects:
+            ProjectSheet(store: store, router: router)
+                .presentationDetents(halfSheetDetents)
+                .presentationDragIndicator(.visible)
         case .library:
             libraryStack
                 .presentationDetents([.large])
@@ -290,12 +311,6 @@ struct RootView: View {
             offloadSheet(bundle) { router.activeSheet = nil }
         case .settings:
             SettingsSheetView(store: store, router: router) {
-                router.activeSheet = nil
-            }
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
-        case .feedback:
-            FeedbackSheetView {
                 router.activeSheet = nil
             }
             .presentationDetents([.large])
@@ -356,6 +371,9 @@ struct RootView: View {
             BrowseFilesView(store: store, bundle: latest(bundle))
         case .script(let id):
             ScriptProjectDetailView(store: store, router: router, scriptID: id)
+                .overlay(alignment: .top) { LibraryToast(store: store) }
+        case .project(let id):
+            ProjectPage(store: store, router: router, projectID: id)
                 .overlay(alignment: .top) { LibraryToast(store: store) }
         }
     }
@@ -433,6 +451,14 @@ struct RootView: View {
         return [.medium, .large]
     }
 
+    /// Tall enough to show every scan and light capture at once.
+    private var addSheetDetents: Set<PresentationDetent> {
+        #if DEBUG || targetEnvironment(simulator)
+        if store.launch.tallSheet { return [.large] }
+        #endif
+        return [.fraction(0.72), .large]
+    }
+
     // MARK: - Onboarding
 
     private func finishOnboarding() {
@@ -473,8 +499,8 @@ struct RootView: View {
         switch sheet {
         case .library, .export:
             true
-        case .tools, .audio, .acam, .flicker, .calibration, .prompter, .scripts, .scriptImport, .offload,
-             .settings, .feedback:
+        case .tools, .audio, .acam, .flicker, .calibration, .prompter, .scripts, .scriptImport, .projects, .offload,
+             .settings:
             false
         }
     }
@@ -498,9 +524,6 @@ struct RootView: View {
     // MARK: - Hardware Capture & Modal Pause
 
     private func stopActiveAudioOnlyCapture() {
-        if store.roomTone.phase == .countdown || store.roomTone.phase == .recording {
-            store.backend?.stopRoomTone(discard: false)
-        }
         if store.isRecordingWildTrack {
             store.backend?.stopWildTrack()
         }

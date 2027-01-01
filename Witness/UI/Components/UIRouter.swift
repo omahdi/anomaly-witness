@@ -14,12 +14,13 @@ enum ControlsPage: String, Hashable, Sendable { case pro }
 enum SettingsPage: String, Hashable, Sendable { case advanced }
 
 enum OnboardingStep: Int, CaseIterable, Sendable {
-    case welcome, mode, permissions
+    case welcome, records, permissions
 
     #if DEBUG || targetEnvironment(simulator)
+    /// The step, then optional preview flags after a dash: `records-unknown`, `welcome-tour`.
     init(launchArg: String?) {
-        switch launchArg?.lowercased() {
-        case "mode", "setup", "1": self = .mode
+        switch launchArg?.lowercased().split(separator: "-").first {
+        case "records", "1": self = .records
         case "permissions", "perms", "2": self = .permissions
         default: self = .welcome
         }
@@ -52,7 +53,20 @@ enum InspectorTab: String, CaseIterable, Identifiable, Sendable {
     #endif
 }
 
-/// Top-level Library segment filter.
+/// The Library's two halves: projects, or every recording on its own.
+enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
+    case projects, recordings
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .projects: "Projects"
+        case .recordings: "All recordings"
+        }
+    }
+}
+
+/// Filters for All recordings.
 enum LibraryFilter: String, CaseIterable, Identifiable, Sendable {
     case all, scripts, takes, scans, light
 
@@ -83,6 +97,7 @@ enum LibraryRoute: Hashable, Sendable {
     case take(RecordingBundle)
     case files(RecordingBundle)
     case script(String)
+    case project(String)
 }
 
 /// Screens pushed inside the Scripts sheet.
@@ -126,11 +141,11 @@ enum ActiveSheet: Identifiable, Equatable {
     case prompter
     case scripts
     case scriptImport(PendingScriptImport)
+    case projects
     case library
     case export(RecordingBundle)
     case offload(RecordingBundle?)
     case settings
-    case feedback
 
     var id: String {
         switch self {
@@ -142,20 +157,20 @@ enum ActiveSheet: Identifiable, Equatable {
         case .prompter: "prompter"
         case .scripts: "scripts"
         case .scriptImport(let pending): "script_import_\(pending.id.uuidString)"
+        case .projects: "projects"
         case .library: "library"
         case .export(let b): "export_\(b.id)"
         case .offload(let b): "offload_\(b?.id ?? "all")"
         case .settings: "settings"
-        case .feedback: "feedback"
         }
     }
 
     /// Sheets that should pause the live camera session while presented.
     var pausesCamera: Bool {
         switch self {
-        case .library, .export, .offload, .settings, .feedback:
+        case .library, .export, .offload, .settings:
             true
-        case .tools, .audio, .acam, .flicker, .calibration, .prompter, .scripts, .scriptImport:
+        case .tools, .audio, .acam, .flicker, .calibration, .prompter, .scripts, .scriptImport, .projects:
             false
         }
     }
@@ -195,7 +210,12 @@ enum PendingPresentation: Equatable {
 final class WitnessRouter {
     /// `@AppStorage` key: true shows the Library as a list instead of posters.
     nonisolated static let libraryListKey = "witness.library.list"
+    nonisolated static let proStripKey = "witness.proStrip.v1"
 
+    /// The strip of pro controls over the picture. Stays on once turned on.
+    var isProStripOn: Bool = UserDefaults.standard.bool(forKey: WitnessRouter.proStripKey) {
+        didSet { UserDefaults.standard.set(isProStripOn, forKey: Self.proStripKey) }
+    }
     var isControlsOpen: Bool = false
     var controlsPath: [ControlsPage] = []
     var controlsDetent: PresentationDetent = .medium
@@ -203,6 +223,17 @@ final class WitnessRouter {
     var activeCover: ActiveCover?
     var showOnboarding: Bool = false
     var onboardingStep: OnboardingStep = .welcome
+    #if DEBUG || targetEnvironment(simulator)
+    /// `-screen gallery -tab <name>[:<arg>]` shows one new view on its own for simulator screenshots.
+    var debugGallery: String?
+    /// `-prodial <control>[:help]` opens the Pro strip on that dial.
+    var debugDial: String?
+    /// `-camerastate starting|slow|stalled` holds that wait. Problems are staged in the store.
+    var debugCameraState: CameraState?
+    /// `-camerastate <name>+open` unfolds the explainer too.
+    var debugOpensExplainers = false
+    #endif
+    var librarySection: LibrarySection = .projects
     var libraryFilter: LibraryFilter = .all
     var libraryPath: [LibraryRoute] = []
     var librarySheet: LibrarySheet?
@@ -309,10 +340,6 @@ final class WitnessRouter {
         }
     }
 
-    func toggleControls() {
-        if isControlsOpen { closeControls() } else { openControls() }
-    }
-
     func openSheet(_ sheet: ActiveSheet) {
         if activeSheet == sheet && !isDismissing {
             pendingPresentation = nil
@@ -387,7 +414,9 @@ final class WitnessRouter {
         }
     }
 
+    /// Opens on Projects. Asking for a filter opens All recordings instead.
     func openLibrary(filter: LibraryFilter? = nil) {
+        librarySection = filter == nil ? .projects : .recordings
         if let filter { libraryFilter = filter }
         requestedInspectorTab = nil
         libraryPath = []
@@ -426,6 +455,27 @@ final class WitnessRouter {
         }
     }
 
+    /// Opens a project in place when inside the Library, otherwise opens the Library on it.
+    func openProject(_ id: String) {
+        librarySection = .projects
+        if activeSheet == .library {
+            librarySheet = nil
+            libraryPath.append(.project(id))
+        } else {
+            requestedInspectorTab = nil
+            libraryPath = [.project(id)]
+            openSheet(.library)
+        }
+    }
+
+    /// Opens a take from the camera's project sheet, so Back leads to its project.
+    func openProjectTake(_ bundle: RecordingBundle, projectID: String) {
+        requestedInspectorTab = nil
+        librarySection = .projects
+        libraryPath = [.project(projectID), .take(bundle)]
+        openSheet(.library)
+    }
+
     func openScriptImport(_ pending: PendingScriptImport) {
         openSheet(.scriptImport(pending))
     }
@@ -433,6 +483,7 @@ final class WitnessRouter {
     /// Opens a take inside the Library, so Back always leads to every recording.
     func openInspector(_ bundle: RecordingBundle, tab: InspectorTab? = nil) {
         requestedInspectorTab = tab
+        librarySection = .recordings
         libraryPath = [.take(bundle)]
         openSheet(.library)
     }
@@ -470,10 +521,6 @@ final class WitnessRouter {
     func openSettings(_ page: SettingsPage? = nil) {
         settingsPath = page.map { [$0] } ?? []
         openSheet(.settings)
-    }
-
-    func openFeedback() {
-        openSheet(.feedback)
     }
 
     func openMarkers(checkerboard: Bool = false) {

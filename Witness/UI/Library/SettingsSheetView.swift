@@ -75,9 +75,7 @@ struct SettingsSheetView: View {
     // MARK: - Setup
 
     private var setupChoices: [AppSetupMode] {
-        AppSetupMode.allCases.filter { mode in
-            mode != .scan || store.isSimulated || !store.didDiscoverGear || !store.scanChoices.isEmpty
-        }
+        AppSetupMode.allCases.filter { $0 != .scan }
     }
 
     private var setupSection: some View {
@@ -348,20 +346,10 @@ struct SettingsSheetView: View {
             }
             .accessibilityIdentifier("settings.replay_onboarding")
 
-            Button {
-                router.openFeedback()
-            } label: {
-                Text("Send Feedback")
-                    .foregroundStyle(Color.primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityIdentifier("settings.feedback")
-
+            webLink("Send Feedback", id: "settings.feedback",
+                    destination: URL(string: "https://github.com/anomalyco/witness/issues")!)
             webLink("Privacy Policy", id: "settings.privacy_policy",
                     destination: URL(string: "https://github.com/anomalyco/witness/blob/main/PRIVACY.md")!)
-            webLink("Support", id: "settings.support",
-                    destination: URL(string: "https://github.com/anomalyco/witness/issues")!)
 
             LabeledContent("Version") {
                 Text(versionText).monospacedDigit()

@@ -167,7 +167,7 @@ private enum AudioMeterScale {
 /// so the enclosing viewfinder hierarchy is never invalidated on meter ticks.
 struct CompactAudioMeterButton: View {
     let meterHub: MeterHub
-    let fallback: AudioMeterSnapshot
+    let fallback: () -> AudioMeterSnapshot
     var micDenied: Bool = false
     let action: () -> Void
 
@@ -185,6 +185,7 @@ struct CompactAudioMeterButton: View {
     nonisolated private static let pillHeight: CGFloat = 44
 
     var body: some View {
+        let fallback = self.fallback()
         Button(action: action) {
             Group {
                 if micDenied {
@@ -241,7 +242,7 @@ struct CompactAudioMeterButton: View {
     }
 
     private var accessibilitySummary: String {
-        let channels = AudioMeterScale.resolveSnapshot(from: meterHub, fallback: fallback).channels
+        let channels = AudioMeterScale.resolveSnapshot(from: meterHub, fallback: fallback()).channels
         let clipped = channels.contains(where: \.clipped)
         let maxPeak = channels.map(\.peakDBFS).filter(\.isFinite).max() ?? -96
         let peakText = maxPeak > -90 ? "peak \(WT.dbString(maxPeak)) dBFS" : "quiet"
@@ -914,7 +915,7 @@ struct AudioCorrelationBar: View {
     }
 }
 
-// MARK: - 4. Room Tone 10 Hz RMS Trace Chart
+// MARK: - 4. Legacy Room Tone 10 Hz RMS Trace Chart
 
 struct RoomToneTraceChart: View {
     let snapshot: RoomToneSnapshot
@@ -932,7 +933,7 @@ struct RoomToneTraceChart: View {
             }
 
             if snapshot.historyDB.isEmpty {
-                Text("Waiting for room tone")
+                Text("No level history")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(WT.inkTertiary)
                     .padding(.horizontal, 8)
@@ -955,7 +956,7 @@ struct RoomToneTraceChart: View {
     }
 
     private var accessibilityValue: String {
-        guard !snapshot.historyDB.isEmpty else { return "Waiting for room tone" }
+        guard !snapshot.historyDB.isEmpty else { return "No level history" }
         var parts: [String] = []
         if snapshot.noiseFloorDBFS.isFinite && snapshot.noiseFloorDBFS > -90 {
             parts.append("Noise floor \(WT.dbString(snapshot.noiseFloorDBFS)) dBFS")

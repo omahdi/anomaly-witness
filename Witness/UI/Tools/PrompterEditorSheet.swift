@@ -126,6 +126,10 @@ struct PrompterEditorSheet: View {
 
     // MARK: - Scrolling
 
+    nonisolated static func textSizeLabel(_ size: Double) -> String {
+        "\(SafeNumber.int(size, in: 18...56) ?? 26) pt"
+    }
+
     private var scrollingSection: some View {
         let script = store.setup.script
         return Section("Scrolling") {
@@ -149,7 +153,7 @@ struct PrompterEditorSheet: View {
             } else {
                 sliderRow("Pace", value: "\(Int(paceBinding.wrappedValue)) WPM", binding: paceBinding, range: Self.paceRange, id: "prompter.pace")
             }
-            sliderRow("Text Size", value: "\(Int(script.size.rounded())) pt", binding: sizeBinding, range: 18...56, id: "prompter.size")
+            sliderRow("Text Size", value: Self.textSizeLabel(script.size), binding: sizeBinding, range: 18...56, id: "prompter.size")
             Toggle("Mirror Text", isOn: mirroredBinding)
                 .witnessSwitch()
                 .accessibilityIdentifier("prompter.mirror")

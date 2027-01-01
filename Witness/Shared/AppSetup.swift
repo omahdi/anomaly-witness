@@ -9,12 +9,10 @@ enum AppSetupMode: String, CaseIterable, Identifiable, Sendable {
 
     /// Saved choice, or the closest match for people who used Witness before this choice existed.
     static func saved(in defaults: UserDefaults = .standard) -> AppSetupMode {
-        if let raw = defaults.string(forKey: defaultsKey), let mode = AppSetupMode(rawValue: raw) { return mode }
-        switch defaults.string(forKey: "way") {
-        case "other": return .companion
-        case "room": return .scan
-        default: return .solo
+        if let raw = defaults.string(forKey: defaultsKey), let mode = AppSetupMode(rawValue: raw) {
+            return mode == .scan ? .solo : mode
         }
+        return defaults.string(forKey: "way") == "other" ? .companion : .solo
     }
 
     func save(in defaults: UserDefaults = .standard) { defaults.set(rawValue, forKey: Self.defaultsKey) }
@@ -44,7 +42,7 @@ enum AppSetupMode: String, CaseIterable, Identifiable, Sendable {
 
     /// Built-in preset that carries this setup.
     var wayID: String { self == .companion ? "other" : "go" }
-    var openingMode: ViewfinderMode { self == .scan ? .scan : .capture }
+    var openingMode: ViewfinderMode { .capture }
 
     /// First supported scan type for this setup; nil when the iPhone cannot scan.
     func openingScan(gear: Gear) -> ScanSubmode? {
@@ -98,6 +96,7 @@ enum ViewfinderMode: String, CaseIterable, Identifiable, Sendable {
 /// Jobs opened from Tools that borrow the viewfinder and hide the mode strip until they end.
 enum ToolCapture: String, CaseIterable, Identifiable, Sendable {
     case guidedSet, cleanPlate, chart
+    case roomScan, spaceScan, objectScan, faceScan, hdri
 
     var id: String { rawValue }
     var title: String {
@@ -105,6 +104,34 @@ enum ToolCapture: String, CaseIterable, Identifiable, Sendable {
         case .guidedSet: "Guided Set Capture"
         case .cleanPlate: "Clean Plate"
         case .chart: "Color Chart"
+        case .roomScan: "Room Scan"
+        case .spaceScan: "3D Scan"
+        case .objectScan: "Object Scan"
+        case .faceScan: "Face Scan"
+        case .hdri: "HDRI"
+        }
+    }
+
+    static func scan(_ submode: ScanSubmode) -> ToolCapture {
+        switch submode {
+        case .room: .roomScan
+        case .lidar: .spaceScan
+        case .object: .objectScan
+        case .face: .faceScan
+        }
+    }
+
+    static func current(mode: CaptureMode, scan: ScanSubmode, hdri: HDRISubmode) -> ToolCapture? {
+        switch mode {
+        case .take, .dual, .audio: nil
+        case .doItAll: .guidedSet
+        case .scan: .scan(scan)
+        case .hdri:
+            switch hdri {
+            case .probe: .hdri
+            case .cleanPlate: .cleanPlate
+            case .chart: .chart
+            }
         }
     }
 }
@@ -122,13 +149,66 @@ enum CaptureCameraChoice: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// "Lock for VFX": exposure, focus and white balance held together.
+/// A camera reading can change while the app still has a lock to release.
 struct VFXLockState: Equatable, Sendable {
-    var exposure: Bool
-    var focus: Bool
-    var whiteBalance: Bool
-    var isOn: Bool { exposure && focus && whiteBalance }
+    let reading: CameraReading
+    let light: Setup.Light
+    let exposureFocusOn: Bool
+    let whiteBalanceOn: Bool
+
+    private var exposureHeld: Bool { reading.aeLocked || light.way == .hand }
+    private var focusHeld: Bool { reading.afLocked || light.focus == .fixed }
+    private var exposureFocusHeld: Bool { exposureHeld && focusHeld }
+    private var whiteBalanceHeld: Bool { reading.awbLocked || light.whiteByHand }
+
+    // Count the pair as lost only once white balance is engaged or held.
+    private var hasLostLock: Bool {
+        (exposureFocusOn && !exposureFocusHeld && (whiteBalanceOn || whiteBalanceHeld)) || (whiteBalanceOn && !whiteBalanceHeld)
+    }
+
+    var isOn: Bool { (exposureFocusHeld && whiteBalanceHeld) || hasLostLock }
+    var isHeldByHand: Bool { light.way == .hand && light.focus == .fixed && light.whiteByHand }
+
+    func toggles(for on: Bool) -> (exposureFocus: Bool, whiteBalance: Bool) {
+        if !on { return (exposureFocusOn, whiteBalanceOn) }
+        return (!exposureFocusHeld && !exposureFocusOn, !whiteBalanceHeld && !whiteBalanceOn)
+    }
+
+    var detail: String {
+        if isHeldByHand { return "Held by your manual settings." }
+        if hasLostLock {
+            switch (exposureHeld, focusHeld, whiteBalanceHeld) {
+            case (true, true, true): break
+            case (true, false, true): return "Holds exposure and white balance. Focus is not locked."
+            case (true, true, false): return "Holds exposure and focus. White balance is not locked."
+            case (false, true, true): return "Holds focus and white balance. Exposure is not locked."
+            case (true, false, false): return "Holds exposure. Focus and white balance are not locked."
+            case (false, true, false): return "Holds focus. Exposure and white balance are not locked."
+            case (false, false, true): return "Holds white balance. Exposure and focus are not locked."
+            case (false, false, false): return "Exposure, focus, and white balance are not locked."
+            }
+        } else if light.way == .held, !reading.aeLocked, !reading.afLocked, !reading.awbLocked {
+            return "Locks when you record."
+        }
+        return "Holds exposure, focus, and white balance"
+    }
 }
+
+extension CameraReading {
+    struct Locks: Equatable, Sendable {
+        var exposure = false
+        var focus = false
+
+        var badge: (text: String, accessibilityLabel: String) {
+            if exposure && !focus { return ("AE locked", "AE locked") }
+            return ("AE/AF locked", "AE and AF locked")
+        }
+    }
+
+    var locks: Locks { Locks(exposure: aeLocked, focus: afLocked) }
+    var focusLockBadge: (text: String, accessibilityLabel: String) { locks.badge }
+}
+
 // MARK: - Video quality
 
 enum VideoQualityPreset: String, CaseIterable, Identifiable, Sendable {
@@ -191,7 +271,7 @@ enum VideoQualityPreset: String, CaseIterable, Identifiable, Sendable {
 
 extension Gear {
     func supports(_ scan: ScanSubmode) -> Bool {
-        if isSimulated { return true }
+        if isSimulated && self == Self.simulatorProfile { return true }
         switch scan {
         case .room: return supportsRoomPlan
         case .lidar: return supportsSceneReconstruction
@@ -210,7 +290,7 @@ extension Gear {
         for (index, path) in used.enumerated() {
             var camera = s[keyPath: path]
             let size = index == 0 ? (width: 3840, height: 2160) : (width: 1920, height: 1080)
-            if camera.width * camera.height > size.width * size.height {
+            if SafeNumber.multiply(camera.width, camera.height) > SafeNumber.multiply(size.width, size.height) {
                 camera.width = size.width
                 camera.height = size.height
             }
@@ -246,7 +326,6 @@ extension Setup {
         sound.bluetooth = old.sound.bluetooth
         sound.windNoiseRemoval = old.sound.windNoiseRemoval
         sound.foaFlipX = old.sound.foaFlipX
-        sound.roomToneSeconds = old.sound.roomToneSeconds
     }
 
     /// Resets every control that no longer has a switch, so nobody keeps a hidden value.
@@ -301,13 +380,7 @@ extension WitnessStore {
 
     /// The tool that currently owns the viewfinder, if any.
     var toolCapture: ToolCapture? {
-        if mode == .doItAll { return .guidedSet }
-        guard mode == .hdri else { return nil }
-        switch hdriSubmode {
-        case .probe: return nil
-        case .cleanPlate: return .cleanPlate
-        case .chart: return .chart
-        }
+        ToolCapture.current(mode: mode, scan: scanSubmode, hdri: hdriSubmode)
     }
 
     /// How Capture films by default: `.dual` records both cameras, `.take` only the one in focus.
@@ -333,13 +406,14 @@ extension WitnessStore {
         [ScanSubmode.room, .lidar, .object, .face].filter { gear.supports($0) }
     }
 
-    /// Manual values already hold still, so they count as locked.
     var vfxLock: VFXLockState {
-        VFXLockState(
-            exposure: reading.aeLocked || setup.light.way == .hand,
-            focus: reading.afLocked || setup.light.focus == .fixed,
-            whiteBalance: reading.awbLocked || setup.light.whiteByHand
-        )
+        let light = setup.light
+        // The simulator reports its locks through the reading, including manual values.
+        let exposureFocusOn = isSimulated
+            ? (reading.aeLocked && light.way != .hand) || (reading.afLocked && light.focus != .fixed)
+            : focusLocked
+        let whiteBalanceOn = isSimulated ? reading.awbLocked && !light.whiteByHand : whiteBalanceLocked
+        return VFXLockState(reading: reading, light: light, exposureFocusOn: exposureFocusOn, whiteBalanceOn: whiteBalanceOn)
     }
 
     var videoQuality: VideoQualityPreset? { VideoQualityPreset.matching(setup, gear: gear) }

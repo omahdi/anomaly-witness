@@ -93,7 +93,9 @@ enum ZipArchiveWriter {
                 items.append(Item(name: Data(path.utf8), path: path, source: entry.source, size: UInt64(data.count), modified: .now))
             case .file(let url):
                 var info = stat()
-                guard stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size >= 0 else {
+                guard url.isFileURL, BundleFile.isDirectory(url.deletingLastPathComponent()),
+                      Darwin.lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size >= 0 else {
+                    if BundleFile.hasUnexpectedType(url) { continue }
                     throw ZipArchiveError.unreadable(url.lastPathComponent)
                 }
                 items.append(Item(
@@ -122,12 +124,14 @@ enum ZipArchiveWriter {
         progress: @escaping @Sendable (Double) -> Void
     ) throws -> URL {
         var items = try plan(entries)
-        let totalBytes = items.reduce(UInt64(0)) { $0 + $1.size }
-        let overhead = items.reduce(UInt64(256)) { $0 + 200 + 2 * UInt64($1.name.count) }
+        let totalBytes = SafeNumber.sum(items.lazy.map { Int(clamping: $0.size) })
+        let overhead = items.reduce(256) { SafeNumber.add($0, 200 + 2 * $1.name.count) }
+        let archiveBytes = SafeNumber.add(totalBytes, overhead)
+        guard archiveBytes < Int.max else { throw ZipArchiveError.unreadable(url.lastPathComponent) }
 
         let folder = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try checkFreeSpace(for: Int64(clamping: totalBytes + overhead), at: folder)
+        try checkFreeSpace(for: Int64(archiveBytes), at: folder)
 
         let temp = folder.appending(path: ".witness-zip-\(UUID().uuidString).tmp")
         let output = try Output(url: temp)
@@ -151,12 +155,13 @@ enum ZipArchiveWriter {
         }
         report()
 
+        var skipped = Set<String>()
         for index in items.indices {
             try Task.checkCancellation()
             items[index].offset = output.position
             let item = items[index]
             let big = forceZIP64 || item.size >= max32
-            try output.write(localHeader(item, zip64: big))
+            let header = localHeader(item, zip64: big)
 
             var crc = crc32(0, nil, 0)
             func add(_ bytes: UnsafeRawBufferPointer) throws {
@@ -168,6 +173,7 @@ enum ZipArchiveWriter {
 
             switch item.source {
             case .data(let data):
+                try output.write(header)
                 try data.withUnsafeBytes { raw in
                     var start = 0
                     while start < raw.count {
@@ -178,9 +184,17 @@ enum ZipArchiveWriter {
                     }
                 }
             case .file(let source):
-                let fd = open(source.path, O_RDONLY | O_CLOEXEC)
-                guard fd >= 0 else { throw ZipArchiveError.unreadable(source.lastPathComponent) }
-                defer { Darwin.close(fd) }
+                // A file may have become a link since planning. Skip it before writing either header.
+                guard let handle = try? BundleFile.openRegular(source) else {
+                    guard BundleFile.hasUnexpectedType(source) else {
+                        throw ZipArchiveError.unreadable(source.lastPathComponent)
+                    }
+                    skipped.insert(item.path)
+                    continue
+                }
+                defer { try? handle.close() }
+                let fd = handle.fileDescriptor
+                try output.write(header)
                 var remaining = item.size
                 while true {
                     try Task.checkCancellation()
@@ -204,6 +218,10 @@ enum ZipArchiveWriter {
             try output.overwrite(patch, at: item.offset + 14)
         }
 
+        if !skipped.isEmpty {
+            items.removeAll { skipped.contains($0.path) }
+            guard !items.isEmpty else { throw ZipArchiveError.nothingToExport }
+        }
         let directoryOffset = output.position
         var usedZIP64 = forceZIP64
         for item in items {
@@ -416,12 +434,23 @@ enum LocationScrubber {
     private static let altitudePath = "sensors/altitude_abs.csv"
     private static let headingColumns = ["lat", "lon", "alt_m"]
 
+    // Recovery keeps the unparseable original, adding a suffix on subsequent recoveries.
+    private static func infoBackups(in bundleURL: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: bundleURL.path).filter { name in
+            name == "info.json.corrupt.bak" || (name.hasPrefix("info.json.corrupt-") && name.hasSuffix(".bak"))
+        }
+    }
+
     static func hasLocation(in bundleURL: URL) -> Bool {
         func hasCoordinates(_ any: Any?) -> Bool {
             guard let d = any as? [String: Any],
                   let lat = (d["latitude"] as? NSNumber)?.doubleValue,
                   let lon = (d["longitude"] as? NSNumber)?.doubleValue else { return false }
             return lat.isFinite && lon.isFinite
+        }
+        guard let backups = try? infoBackups(in: bundleURL), backups.isEmpty else { return true }
+        for path in [infoPath, sunPath, headingPath, altitudePath] {
+            if BundleFile.hasUnexpectedType(bundleURL.appending(path: path)) { return true }
         }
         if let info = SafeJSON.readDictionary(from: bundleURL.appending(path: infoPath)),
            hasCoordinates(info["place"]) || hasCoordinates(info["sun"]) { return true }
@@ -432,11 +461,13 @@ enum LocationScrubber {
 
     /// Throws rather than let a file through that could still hold coordinates.
     static func edits(for bundleURL: URL) throws -> Edits {
-        var edits = Edits()
+        var edits = Edits(omitting: Set(try infoBackups(in: bundleURL)))
 
         let infoURL = bundleURL.appending(path: infoPath)
         switch SafeJSON.readDictionaryResult(from: infoURL) {
         case .missing: break
+        case .readError where BundleFile.hasUnexpectedType(infoURL) && !BundleFile.isDirectory(infoURL):
+            edits.omitting.insert(infoPath)
         case .readError, .parseError: throw LocationScrubError.unreadable(infoPath)
         case .value(let info):
             var clean = strip(info) as? [String: Any] ?? [:]
@@ -455,13 +486,20 @@ enum LocationScrubber {
         }
 
         let headingURL = bundleURL.appending(path: headingPath)
-        if FileManager.default.fileExists(atPath: headingURL.path) {
-            guard let data = try? Data(contentsOf: headingURL) else { throw LocationScrubError.unreadable(headingPath) }
+        // A link is left out. Anything else that exists is cleaned, or the export stops.
+        // A folder here could hold files of its own, so it stops the export too.
+        if BundleFile.hasUnexpectedType(headingURL), !BundleFile.isDirectory(headingURL) {
+            edits.omitting.insert(headingPath)
+        } else if FileManager.default.fileExists(atPath: headingURL.path) {
+            guard let handle = try? BundleFile.openRegular(headingURL) else { throw LocationScrubError.unreadable(headingPath) }
+            defer { try? handle.close() }
+            guard let data = try? handle.readToEnd() ?? Data() else { throw LocationScrubError.unreadable(headingPath) }
             let clean = emptyingColumns(headingColumns, in: data)
             if clean != data { edits.replacing[headingPath] = clean }
         }
 
-        if FileManager.default.fileExists(atPath: bundleURL.appending(path: altitudePath).path) {
+        let altitudeURL = bundleURL.appending(path: altitudePath)
+        if BundleFile.hasUnexpectedType(altitudeURL) || FileManager.default.fileExists(atPath: altitudeURL.path) {
             edits.omitting.insert(altitudePath)
         }
 
@@ -502,10 +540,9 @@ enum LocationScrubber {
             let name = plain(key)
             if let list = value as? [Any], name.hasPrefix("direction") {
                 out[key] = list.compactMap { ($0 as? NSNumber)?.doubleValue }.map { ($0 * 100).rounded() / 100 + 0 }
-            } else if name.hasSuffix("deg"), let n = (value as? NSNumber)?.doubleValue, n.isFinite {
-                let whole = n.rounded() + 0
+            } else if name.hasSuffix("deg"), let n = (value as? NSNumber)?.doubleValue {
                 let isBearing = name.hasPrefix("azimuth") || name.contains("heading")
-                out[key] = isBearing && whole == 360 ? 0 : Int(whole)
+                out[key] = SafeNumber.int(n).map { isBearing && $0 == 360 ? 0 : $0 }
             }
         }
         return out
@@ -585,8 +622,17 @@ enum LocationScrubber {
                 files[index]["bytes"] = data.count
                 files[index]["sha256"] = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             }
+            var total = 0
+            for file in files {
+                guard let number = file["bytes"] as? NSNumber, let bytes = Int(exactly: number),
+                      bytes >= 0, bytes < Int.max - total else {
+                    edits.omitting.insert(name)
+                    return
+                }
+                total += bytes
+            }
             manifest["files"] = files
-            manifest["total_bytes"] = files.reduce(Int64(0)) { $0 + (($1["bytes"] as? NSNumber)?.int64Value ?? 0) }
+            manifest["total_bytes"] = total
             edits.replacing[name] = try jsonData(manifest)
         }
     }

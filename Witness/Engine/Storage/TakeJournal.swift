@@ -1,10 +1,14 @@
 import Foundation
+import Darwin
 import CoreMedia
 import os
 
 /// Append-only, flushed `journal.jsonl` write-ahead log (WAL) for every `.witness` bundle capture.
 /// Events: `begin`, `part_start`, `checkpoint`, `marker`, `drop`, `part_end`, `finalize_start`, `committed`.
 final class TakeJournal: @unchecked Sendable {
+    // A hot take can log a drop for every shed frame, far exceeding ordinary JSON sidecars.
+    static let maxReadBytes = 256 * 1024 * 1024
+
     enum EventKind: String, Codable, Sendable {
         case begin
         case partStart = "part_start"
@@ -33,24 +37,17 @@ final class TakeJournal: @unchecked Sendable {
         self.url = bundleURL.appending(path: "journal.jsonl")
         let fm = FileManager.default
         try fm.createDirectory(at: bundleURL, withIntermediateDirectories: true)
+        guard BundleFile.isDirectory(bundleURL) else { throw CocoaError(.fileWriteNoPermission) }
+        let h = try BundleFile.openRegular(url, flags: O_RDWR | O_CREAT | O_APPEND, maxBytes: Self.maxReadBytes)
         var initialSeq = 0
-        if append, fm.fileExists(atPath: url.path) {
-            let existing = Self.readEntries(at: url)
-            initialSeq = (existing.last?.seq ?? -1) + 1
-            // Ensure existing file ends with newline before appending.
-            if let data = try? Data(contentsOf: url), let last = data.last, last != 0x0A {
-                if let h = try? FileHandle(forWritingTo: url) {
-                    _ = try? h.seekToEnd()
-                    try? h.write(contentsOf: Data([0x0A]))
-                    try? h.close()
-                }
-            }
+        if !append {
+            try h.truncate(atOffset: 0)
         } else {
-            try? fm.removeItem(at: url)
-            fm.createFile(atPath: url.path, contents: nil)
+            try h.seek(toOffset: 0)
+            let data = try SafeJSON.readData(from: h, maxBytes: Self.maxReadBytes)
+            initialSeq = SafeNumber.add(Self.entries(in: data).last?.seq ?? -1, 1)
+            if !data.isEmpty, data.last != 0x0A { try h.write(contentsOf: Data([0x0A])) }
         }
-        let h = try FileHandle(forWritingTo: url)
-        _ = try h.seekToEnd()
         self.handle = h
         let startSeq = initialSeq
         lock.withLock { $0.seq = startSeq }
@@ -115,7 +112,7 @@ final class TakeJournal: @unchecked Sendable {
             let line: Data?
             if !s.closed {
                 let seq = s.seq
-                s.seq += 1
+                s.seq = SafeNumber.add(seq, 1)
                 if event == .committed {
                     s.committed = true
                     s.closed = true
@@ -167,15 +164,22 @@ final class TakeJournal: @unchecked Sendable {
 
     /// Reads all valid complete lines from a `journal.jsonl` file (ignoring a truncated trailing line).
     static func readEntries(at url: URL) -> [Entry] {
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return [] }
-        let text = String(decoding: data, as: UTF8.self)
+        guard let data = try? SafeJSON.readData(from: url, maxBytes: maxReadBytes) else { return [] }
+        return entries(in: data)
+    }
+
+    private static func entries(in data: Data) -> [Entry] {
         var out: [Entry] = []
-        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            guard let lineData = rawLine.data(using: .utf8),
+        var start = data.startIndex
+        while start < data.endIndex {
+            let end = data[start...].firstIndex(of: 0x0A) ?? data.endIndex
+            let lineData = data[start..<end]
+            start = end == data.endIndex ? end : data.index(after: end)
+            guard !lineData.isEmpty,
                   let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
                   let evStr = obj["event"] as? String,
                   let ev = EventKind(rawValue: evStr) else { continue }
-            let seq = obj["seq"] as? Int ?? out.count
+            let seq = (obj["seq"] as? Int).flatMap { SafeNumber.int($0, in: SafeNumber.countRange) } ?? out.count
             let tHost = (obj["t_host"] as? NSNumber)?.doubleValue ?? 0
             let wall = obj["wall"] as? String ?? ""
             var fields: [String: String] = [:]
@@ -192,11 +196,12 @@ final class TakeJournal: @unchecked Sendable {
     static func isCommitted(bundleURL: URL) -> Bool {
         let url = bundleURL.appending(path: "journal.jsonl")
         guard FileManager.default.fileExists(atPath: url.path) else { return true }
-        guard let data = try? Data(contentsOf: url), !data.isEmpty, data.last == 0x0A else {
+        guard let data = try? SafeJSON.readData(from: url, maxBytes: maxReadBytes), data.last == 0x0A,
+              let end = data.lastIndex(where: { $0 != 0x0A }) else {
             return false
         }
-        guard let lastSlice = data.split(separator: 0x0A, omittingEmptySubsequences: true).last,
-              let obj = (try? JSONSerialization.jsonObject(with: Data(lastSlice))) as? [String: Any],
+        let start = data[..<end].lastIndex(of: 0x0A).map { data.index(after: $0) } ?? data.startIndex
+        guard let obj = (try? JSONSerialization.jsonObject(with: data[start...end])) as? [String: Any],
               let evStr = obj["event"] as? String,
               EventKind(rawValue: evStr) == .committed else {
             return false

@@ -9,6 +9,10 @@ import os
 
 private let vfLog = Logger(subsystem: "anomaly.witness", category: "MetalViewfinder")
 
+// After startup the main picture was dark for 33–100 ms and the secondary picture for 100–300 ms.
+private let primaryFrameHold: TimeInterval = 0.10
+private let secondaryFrameHold: TimeInterval = 0.25
+
 // MARK: - Public SwiftUI View
 
 struct MetalViewfinderView: UIViewRepresentable {
@@ -905,6 +909,10 @@ private final class ViewfinderRenderer: @unchecked Sendable {
     private static let bt709ToP3Rows = matrixRows(ColorScience.p3ToBT709.inverse)
     private static let identityRows = matrixRows(matrix_identity_float3x3)
 
+    private enum FramePresence: Equatable, Sendable {
+        case empty, holding(until: DispatchTime), live(after: DispatchTime)
+    }
+
     private struct State: Sendable {
         var config: ViewfinderRenderConfig
         var resolved: ResolvedConfig
@@ -920,7 +928,11 @@ private final class ViewfinderRenderer: @unchecked Sendable {
         var isInWindow: Bool = false
         var isBackgrounded: Bool = false
         var isTornDown: Bool = false
-        var hasLiveFrame: Bool = false
+        var presence: FramePresence = .empty
+        var hasLiveFrame: Bool {
+            if case .live = presence { return true }
+            return false
+        }
         var needsClear: Bool = false
         var resetAspect: Bool = false
         var resetScopeThrottle: Bool = false
@@ -932,6 +944,7 @@ private final class ViewfinderRenderer: @unchecked Sendable {
         let drawableSize: CGSize
         let scopeBox: ScopeDataBox?
         let frameHub: LiveFrameHub
+        let liveFrame: LiveFrame?
         let resetAspect: Bool
         let resetScopeThrottle: Bool
         let forceClear: Bool
@@ -1036,6 +1049,7 @@ private final class ViewfinderRenderer: @unchecked Sendable {
     private var fallbackDepthTextures: [MTLTexture?] = [nil, nil]
     private var fallbackDepthScratch: [UInt16] = []
     private var uploadedLUTVersion: UInt64?
+    private var uploadedLUTSpace: ColorDescriptor.Space?
     private var activeLUT3D: MTLTexture?
     private var activeLUT1D: MTLTexture?
     private var activeLUTKind: UInt32 = 0
@@ -1067,7 +1081,6 @@ private final class ViewfinderRenderer: @unchecked Sendable {
         queue?.label = config.isSecondary ? "anomaly.witness.vf.queue.pip" : "anomaly.witness.vf.queue"
         self.commandQueue = queue
 
-        let initialHasLive = (config.isSecondary ? frameHub.latestSecondary() : frameHub.latestPrimary()) != nil
         self.stateLock = OSAllocatedUnfairLock(
             initialState: State(
                 config: config,
@@ -1076,10 +1089,10 @@ private final class ViewfinderRenderer: @unchecked Sendable {
                 frameHub: frameHub,
                 registeredHub: frameHub,
                 registeredIsSecondary: config.isSecondary,
-                isBackgrounded: isBackgrounded,
-                hasLiveFrame: initialHasLive
+                isBackgrounded: isBackgrounded
             )
         )
+        stateLock.withLock { _ = syncLiveFramePresence(&$0) }
     }
 
     deinit {
@@ -1159,8 +1172,6 @@ private final class ViewfinderRenderer: @unchecked Sendable {
         resetScopeThrottle: Bool
     ) {
         let resolved = ResolvedConfig.resolve(config)
-        let currentLive = (config.isSecondary ? frameHub.latestSecondary() : frameHub.latestPrimary()) != nil
-
         let (rebind, presenceChanged) = stateLock.withLock { s -> ((oldHub: LiveFrameHub, oldSec: Bool, shouldRegister: Bool)?, Bool) in
             guard !s.isTornDown else { return (nil, false) }
             let hubChanged = (s.registeredHub !== frameHub) || (s.registeredIsSecondary != config.isSecondary)
@@ -1168,16 +1179,17 @@ private final class ViewfinderRenderer: @unchecked Sendable {
             let oldHub = s.registeredHub
             let oldSec = s.registeredIsSecondary
             let wasListening = s.isListening
+            let wasLive = s.hasLiveFrame
 
             s.config = config
             s.resolved = resolved
             s.scopeBox = scopeBox
             s.frameHub = frameHub
-            if (s.hasLiveFrame || hubChanged || stoppedHolding) && !currentLive {
+            syncLiveFramePresence(&s)
+            if (wasLive || hubChanged || stoppedHolding) && s.presence == .empty {
                 s.needsClear = true
             }
-            let didChangePresence = (s.hasLiveFrame != currentLive)
-            s.hasLiveFrame = currentLive
+            let didChangePresence = wasLive != s.hasLiveFrame
             if resetScopeThrottle {
                 s.resetScopeThrottle = true
             }
@@ -1202,13 +1214,12 @@ private final class ViewfinderRenderer: @unchecked Sendable {
     }
 
     func refreshLiveFramePresence() {
-        let (hub, isSec) = stateLock.withLock { ($0.frameHub, $0.config.isSecondary) }
-        let present = (isSec ? hub.latestSecondary() : hub.latestPrimary()) != nil
         stateLock.withLock { s in
-            if s.hasLiveFrame && !present {
+            let wasLive = s.hasLiveFrame
+            syncLiveFramePresence(&s)
+            if wasLive && s.presence == .empty {
                 s.needsClear = true
             }
-            s.hasLiveFrame = present
         }
     }
 
@@ -1274,22 +1285,47 @@ private final class ViewfinderRenderer: @unchecked Sendable {
         }
     }
 
-    private func handleIncomingLiveFrame() {
-        let (hub, isSec) = stateLock.withLock { ($0.frameHub, $0.config.isSecondary) }
-        let present = (isSec ? hub.latestSecondary() : hub.latestPrimary()) != nil
-        let notify = stateLock.withLock { s -> Bool in
-            guard !s.isTornDown else { return false }
-            if !present {
+    // Called under stateLock. The hub releases its lock before calling its listeners.
+    @discardableResult
+    private func syncLiveFramePresence(_ s: inout State, expiredDeadline: DispatchTime? = nil) -> LiveFrame? {
+        guard let feed = s.frameHub.latestFeed(isSecondary: s.config.isSecondary) else {
+            s.presence = .empty
+            return nil
+        }
+        let hold = s.config.isSecondary ? secondaryFrameHold : primaryFrameHold
+        let deadline = s.config.isSimulated ? feed.firstArrival : feed.firstArrival + hold
+        // A matching timer releases this feed even if the next render reads the clock early.
+        if s.presence == .live(after: deadline) || expiredDeadline == deadline || DispatchTime.now() >= deadline {
+            s.presence = .live(after: deadline)
+            return feed.frame
+        }
+        if s.presence != .holding(until: deadline) {
+            s.presence = .holding(until: deadline)
+            // A late-mounted view waits only for the remainder, even if no more frames arrive.
+            renderQueue.asyncAfter(deadline: deadline) { [weak self] in
+                self?.handleIncomingLiveFrame(expiring: deadline)
+            }
+        }
+        return nil
+    }
+
+    private func handleIncomingLiveFrame(expiring deadline: DispatchTime? = nil) {
+        let result = stateLock.withLock { s -> (notify: Bool, presence: FramePresence)? in
+            guard !s.isTornDown else { return nil }
+            if let deadline, s.presence != .holding(until: deadline) { return nil }
+            let wasLive = s.hasLiveFrame
+            syncLiveFramePresence(&s, expiredDeadline: deadline)
+            if s.presence == .empty {
                 s.needsClear = true
             }
-            guard s.hasLiveFrame != present else { return false }
-            s.hasLiveFrame = present
-            return true
+            return (wasLive != s.hasLiveFrame, s.presence)
         }
-        if notify {
+        guard let result else { return }
+        if result.notify {
             callbacksLock.withLock { $0.onLiveFramePresenceChange }?()
         }
-        if !present {
+        if case .holding = result.presence { return }
+        if result.presence == .empty {
             scheduleCacheFlush(releaseTransientTextures: false)
         }
         requestRender()
@@ -1326,7 +1362,7 @@ private final class ViewfinderRenderer: @unchecked Sendable {
             let allowClear = snap.forceClear
             let acquiredSlot = stateLock.withLock { s -> Bool in
                 guard !s.isTornDown && !s.isBackgrounded && (!s.config.isPaused || allowClear) && s.isInWindow else {
-                    if allowClear && !s.isTornDown && !s.hasLiveFrame {
+                    if allowClear && !s.isTornDown && s.presence == .empty {
                         s.needsClear = true
                     }
                     return false
@@ -1353,7 +1389,7 @@ private final class ViewfinderRenderer: @unchecked Sendable {
                     }
                     if allowClear && !heldLastFrame {
                         stateLock.withLock { s in
-                            if !s.isTornDown && !s.hasLiveFrame {
+                            if !s.isTornDown && s.presence == .empty {
                                 s.needsClear = true
                             }
                         }
@@ -1365,10 +1401,9 @@ private final class ViewfinderRenderer: @unchecked Sendable {
             let config = snap.config
             let resolved = snap.resolved
             let clearOnly = config.isPaused && allowClear
-            let liveFrame = clearOnly ? nil : (config.isSecondary ? snap.frameHub.latestSecondary() : snap.frameHub.latestPrimary())
+            let liveFrame = snap.liveFrame
             if !clearOnly {
-                syncLiveFramePresence(hasFrame: liveFrame != nil, isSimulated: config.isSimulated)
-                syncLUT(from: snap.frameHub, device: resources.device)
+                syncLUT(from: snap.frameHub, space: liveFrame?.color.space ?? resolved.simSpace, device: resources.device)
             }
 
             if liveFrame == nil, lastWrappedFormat != 0 {
@@ -1790,7 +1825,7 @@ private final class ViewfinderRenderer: @unchecked Sendable {
     }
 
     private func beginRenderSnapshot() -> RenderSnapshot? {
-        stateLock.withLock { s in
+        let (snapshot, changed) = stateLock.withLock { s -> (RenderSnapshot?, Bool) in
             s.pendingRender = false
             guard !s.isTornDown,
                   s.isInWindow,
@@ -1798,37 +1833,35 @@ private final class ViewfinderRenderer: @unchecked Sendable {
                   (!s.config.isPaused || s.needsClear),
                   s.drawableSize.width >= 2.0,
                   s.drawableSize.height >= 2.0 else {
-                return nil
+                return (nil, false)
             }
+            let wasLive = s.hasLiveFrame
+            let frame = s.config.isPaused ? nil : syncLiveFramePresence(&s)
+            // Leave the drawable and any pending clear alone until the feed is ready.
+            if case .holding = s.presence { return (nil, wasLive) }
             let resetAspect = s.resetAspect
             let resetScope = s.resetScopeThrottle
             let forceClear = s.needsClear
             s.resetAspect = false
             s.resetScopeThrottle = false
             s.needsClear = false
-            return RenderSnapshot(
+            let snapshot = RenderSnapshot(
                 config: s.config,
                 resolved: s.resolved,
                 drawableSize: s.drawableSize,
                 scopeBox: s.scopeBox,
                 frameHub: s.frameHub,
+                liveFrame: frame,
                 resetAspect: resetAspect,
                 resetScopeThrottle: resetScope,
                 forceClear: forceClear
             )
-        }
-    }
-
-    private func syncLiveFramePresence(hasFrame: Bool, isSimulated: Bool) {
-        _ = isSimulated
-        let changed = stateLock.withLock { s -> Bool in
-            guard s.hasLiveFrame != hasFrame else { return false }
-            s.hasLiveFrame = hasFrame
-            return !s.isTornDown
+            return (snapshot, wasLive != s.hasLiveFrame)
         }
         if changed {
             callbacksLock.withLock { $0.onLiveFramePresenceChange }?()
         }
+        return snapshot
     }
 
     private func reportLiveAspectIfNeeded(_ aspect: CGFloat) {
@@ -2119,10 +2152,12 @@ private final class ViewfinderRenderer: @unchecked Sendable {
 
     // MARK: - Custom .cube LUT Upload (renderQueue only)
 
-    private func syncLUT(from hub: LiveFrameHub, device: MTLDevice) {
-        let (lut, version) = hub.currentLUT()
-        guard version != uploadedLUTVersion else { return }
+    private func syncLUT(from hub: LiveFrameHub, space: ColorDescriptor.Space, device: MTLDevice) {
+        let version = hub.currentLUT().1
+        guard version != uploadedLUTVersion || space != uploadedLUTSpace else { return }
         uploadedLUTVersion = version
+        uploadedLUTSpace = space
+        let lut = hub.monitorLUT(for: space)
 
         activeLUT3D = nil
         activeLUT1D = nil

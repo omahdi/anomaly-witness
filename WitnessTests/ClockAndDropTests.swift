@@ -177,6 +177,165 @@ struct ClockAndDropTests {
         #expect(!coach.isLearned(.moreLight))
     }
 
+    @Test("A take without the requested room depth warns even without a depth writer")
+    func missingRoomDepth() throws {
+        let health = HealthEvaluator.evaluate(.init(missingDepthStreams: ["room_depth"]))
+        #expect(health.grade == .warn)
+        #expect(health.issues.count == 1)
+        let issue = try #require(health.issues.first)
+        #expect(issue.code == "depth_step_down")
+        #expect(issue.severity == .warn)
+        #expect(issue.stream == "room_depth")
+        #expect(issue.title == "Room depth was on but not recorded")
+        #expect(health.summary == issue.title)
+    }
+
+    @Test("Missing face depth uses the existing front depth name")
+    func missingFaceDepth() throws {
+        let health = HealthEvaluator.evaluate(.init(missingDepthStreams: ["face_depth"]))
+        #expect(health.grade == .warn)
+        #expect(health.issues.count == 1)
+        let issue = try #require(health.issues.first)
+        #expect(issue.code == "depth_step_down")
+        #expect(issue.severity == .warn)
+        #expect(issue.stream == "face_depth")
+        #expect(issue.title == "Front depth was on but not recorded")
+        #expect(health.summary == issue.title)
+    }
+
+    @Test("Losing both depth streams produces two distinct warnings")
+    func missingBothDepthStreams() {
+        let requested = CaptureDepth(room: true, face: true)
+        let dropped = requested.missing(hasRoomDepth: false, hasFaceDepth: false)
+        let health = HealthEvaluator.evaluate(.init(missingDepthStreams: dropped.streamKeys))
+        #expect(health.grade == .warn)
+        #expect(health.summary == "2 warnings")
+        #expect(health.issues.compactMap(\.stream) == ["room_depth", "face_depth"])
+        #expect(Set(health.issues.map(\.id)).count == 2)
+        #expect(health.issues.allSatisfy { $0.code == "depth_step_down" && $0.severity == .warn })
+    }
+
+    @Test("An empty depth step-down leaves a clean take unchanged")
+    func noMissingDepth() {
+        let health = HealthEvaluator.evaluate(.init(missingDepthStreams: []))
+        #expect(health == HealthEvaluator.evaluate(.init()))
+        #expect(health.grade == .clean)
+        #expect(health.summary == HealthEvaluator.cleanSummary)
+        #expect(health.issues.isEmpty)
+    }
+
+    @Test("A depth warning preserves a worse grade and its summary")
+    func missingDepthWithFailedVideo() {
+        let health = HealthEvaluator.evaluate(.init(mainWrittenFrames: 0, missingDepthStreams: ["room_depth"]))
+        #expect(health.grade == .drops)
+        #expect(health.summary == "No video was recorded")
+        #expect(health.issues.contains { $0.code == "zero_frames" })
+        #expect(health.issues.contains { $0.code == "depth_step_down" && $0.stream == "room_depth" })
+    }
+
+    @Test("Recovery preserves an unfinished take's depth warning")
+    func recoverDepthStepDown() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundle = try SafeJSON.createBundleFolder(in: root)
+        let url = bundle.appending(path: "info.json")
+        let health = HealthEvaluator.evaluate(.init(unfinished: true, missingDepthStreams: ["room_depth"]))
+        try SafeJSON.writeThrowing([
+            "unfinished": true,
+            "health": health.grade.rawValue,
+            "health_issues": health.issues.compactMap(SafeJSON.dictionary(from:))
+        ] as [String: Any], to: url)
+
+        let report = await TakeRecovery.recoverBundle(at: bundle)
+        #expect(report != nil)
+        let info = try #require(SafeJSON.readDictionary(from: url))
+        let issues = try #require(info["health_issues"] as? [[String: Any]])
+        #expect(issues.contains { $0["code"] as? String == "depth_step_down" && $0["stream"] as? String == "room_depth" })
+        #expect(issues.filter { $0["code"] as? String == "recovered_orphan" }.count == 1)
+    }
+
+    @Test("Only depth connections requested by the active rig can be missing")
+    func requestedCameraDepth() {
+        let gear = Gear.simulatorProfile
+        let frontOnly = Setup { $0.lidar = true; $0.room.on = false }
+        // Toggling LiDAR changes the engine's requested rig only when a rear camera participates.
+        let requestsRoom = !AVCaptureEngine.isSameRig(
+            frontOnly, frontA: true, frontOnly.with { $0.lidar = false }, frontB: true, gear: gear
+        )
+        let front = CaptureDepth(room: requestsRoom, face: frontOnly.depth)
+        #expect(front.missing(hasRoomDepth: false, hasFaceDepth: true).streamKeys.isEmpty)
+
+        let both = frontOnly.with { $0.room.on = true }
+        let requestsBoth = !AVCaptureEngine.isSameRig(
+            both, frontA: true, both.with { $0.lidar = false }, frontB: true, gear: gear
+        )
+        let requested = CaptureDepth(room: requestsBoth, face: both.depth)
+        #expect(requested.missing(hasRoomDepth: false, hasFaceDepth: true).streamKeys == ["room_depth"])
+        #expect(requested.missing(hasRoomDepth: true, hasFaceDepth: false).streamKeys == ["face_depth"])
+        #expect(requested.missing(hasRoomDepth: true, hasFaceDepth: true).streamKeys.isEmpty)
+
+        var smooth = frontOnly
+        VideoQualityPreset.smoothMotion.apply(to: &smooth, gear: gear)
+        let disabled = CaptureDepth(room: smooth.lidar, face: smooth.depth)
+        #expect(disabled.missing(hasRoomDepth: false, hasFaceDepth: false).streamKeys.isEmpty)
+    }
+
+    @Test("Depth warnings follow open results, survive mode returns and stay quiet while recording")
+    @MainActor
+    func depthStepDownFeedback() {
+        let store = WitnessStore()
+        store.sessionOwner = .avCapture(multiCam: true)
+        store.updateDepthStepDown(.init(room: true))
+        #expect(store.statusToast == "LiDAR off for this camera setup")
+        #expect(store.hasActiveDepthStepDown)
+        store.dismissDepthToast()
+        store.sessionOwner = .arWorld(purpose: "film")
+        #expect(!store.hasActiveDepthStepDown)
+        store.sessionOwner = .avCapture(multiCam: true)
+        store.updateDepthStepDown(.init(room: true))
+        #expect(store.statusToast == nil)
+        #expect(store.hasActiveDepthStepDown)
+        store.updateDepthStepDown(.init(room: true, face: true))
+        #expect(store.statusToast == "LiDAR and face depth off for this camera setup")
+        store.updateDepthStepDown(.init(face: true))
+        #expect(store.statusToast == "Face depth off for this camera setup")
+        store.updateDepthStepDown(.init())
+        #expect(store.statusToast == nil)
+        #expect(!store.hasActiveDepthStepDown)
+        store.updateDepthStepDown(.init(face: true))
+        #expect(store.statusToast == "Face depth off for this camera setup")
+        store.dismissDepthToast()
+        store.phase = .preparing
+        store.updateDepthStepDown(.init(room: true, face: true))
+        #expect(store.statusToast == nil)
+        store.phase = .recording
+        store.updateDepthStepDown(.init(room: true))
+        #expect(store.statusToast == nil)
+    }
+
+    @Test("Countdown skips the depth toast without replaying it on return to idle")
+    @MainActor
+    func countdownSkipsDepthToast() {
+        let store = WitnessStore()
+        store.phase = .countdown(3)
+        store.updateDepthStepDown(.init(room: true))
+        #expect(store.statusToast == nil)
+        #expect(store.lastDepthStepDown.streamKeys == ["room_depth"])
+        store.phase = .idle
+        store.updateDepthStepDown(.init(room: true))
+        #expect(store.statusToast == nil)
+    }
+
+    @Test("Dismissing a depth toast preserves an unrelated message")
+    @MainActor
+    func dismissDepthToastKeepsOtherToast() {
+        let store = WitnessStore()
+        store.updateDepthStepDown(.init(face: true))
+        store.showToast("Scan cancelled")
+        store.dismissDepthToast()
+        #expect(store.statusToast == "Scan cancelled")
+    }
+
     @Test("HealthEvaluator flags silent depth gaps without false positives")
     func healthEvaluatorDepthGaps() {
         func stat(
@@ -273,5 +432,197 @@ struct ClockAndDropTests {
             mainStream: "face", audioExpected: false
         ))
         #expect(shortTake.grade == .clean)
+    }
+
+    @Test("Configured depth cadence follows whole video frame intervals")
+    func configuredDepthCadence() {
+        let rates: [(Double, Double)] = [
+            (24, 24), (25, 25), (30, 30), (48, 24), (50, 25), (60, 30), (100, 25), (120, 30),
+        ]
+        for (video, depth) in rates {
+            let rate = HealthEvaluator.configuredDepthFPS(videoDuration: 1 / video, depthDuration: 1 / min(30, video))
+            #expect(rate == depth, "\(video) fps video")
+        }
+        #expect(HealthEvaluator.configuredDepthFPS(videoDuration: .nan, depthDuration: 1 / 30) == 30)
+        #expect(HealthEvaluator.configuredDepthFPS(videoDuration: 1 / 30, depthDuration: 0) == 0)
+    }
+
+    @Test("Rear depth warns on two of three single-camera and one of three dual-camera 4K 30 takes")
+    func measuredDepthCadence() throws {
+        // Frames and Hz for back video, rear depth and front video (front depth matched), then warning.
+        let runs = [
+            (609, 30.011, 605, 29.814,   0,  0.000, false),
+            (608, 30.012, 546, 26.902,   0,  0.000, true),
+            (609, 30.012, 577, 28.432,   0,  0.000, true),
+            (611, 30.012, 608, 29.913, 609, 29.993, false),
+            (609, 30.012, 531, 26.248, 608, 29.994, true),
+            (609, 30.012, 604, 29.765, 610, 29.994, false),
+        ]
+        for (back, videoHz, rear, depthHz, front, frontHz, slow) in runs {
+            let video = StreamDropStats(
+                stream: "back", nominalFPS: 30, writtenFrames: back, expectedSlots: back,
+                droppedFrames: 0, boundaryIgnored: 0, thermalShed: 0,
+                minDtMs: 33.3, medianDtMs: 33.32, maxDtMs: 33.35,
+                firstTHost: 0, lastTHost: Double(back - 1) / videoHz, reasons: [:]
+            )
+            var depth = video
+            depth.stream = "room_depth"
+            depth.writtenFrames = rear
+            depth.expectedSlots = rear
+            depth.lastTHost = Double(rear - 1) / depthHz
+            depth.maxDtMs = 66.67
+            var stats = [video, depth]
+            if front > 0 {
+                var face = video
+                face.stream = "face"
+                face.writtenFrames = front
+                face.expectedSlots = front
+                face.lastTHost = Double(front - 1) / frontHz
+                stats.append(face)
+                face.stream = "face_depth"
+                stats.append(face)
+            }
+            let health = HealthEvaluator.evaluate(.init(streamStats: stats, mainStream: "back"))
+            #expect(health.grade == (slow ? .warn : .clean), "\(rear) depth frames")
+            #expect(health.issues.map(\.code) == (slow ? ["depth_slow"] : []))
+            if slow {
+                let issue = try #require(health.issues.first)
+                #expect(issue.stream == "room_depth")
+                #expect(issue.severity == .warn)
+                #expect(issue.title == "Room depth ran slower than expected")
+                #expect(issue.atSeconds == nil)
+                #expect(health.summary == issue.title)
+            }
+        }
+    }
+
+    @Test("Depth respects intentional rates, the paired video, and the minimum span and shortfall")
+    func depthCadenceLimits() {
+        // Paired streams, span, configured video Hz and frames, configured depth Hz and frames.
+        let clean = [
+            ("face", "face_depth", 20.0, 30.0, 601, 15.0, 300), // Hypothetical half-rate input
+            ("back", "room_depth", 612 / 30.011, 30.0, 613, 15.0, 307), // Live tracking
+            ("scan", "scan_depth", 20.0, 30.0, 601, 15.0, 300),
+            ("room", "room_depth", 20.0, 60.0, 1201, 30.0, 600),
+            ("back", "room_depth", 20.0, 24.0, 481, 24.0, 480),
+            ("back", "room_depth", 20.0, 30.0, 481, 30.0, 480), // Video achieved only 24 Hz
+            ("back", "room_depth", 20.0, 30.0, 601, 0.0, 300), // Unknown depth rate
+            ("back", "face_depth", 20.0, 30.0, 601, 30.0, 300), // No paired front video
+            ("back", "room_depth", 2.99, 30.0, 91, 30.0, 60),
+            ("back", "room_depth", 3.0, 30.0, 91, 15.0, 41), // Only four missing
+            ("back", "room_depth", 20.0, 30.0, 601, 30.0, 570), // Exactly 95%
+            ("back", "room_depth", 4.187, 24.0, 101, 30.0, 95), // Exactly 95% of achieved video rate
+        ]
+        for (camera, stream, span, videoRate, frames, rate, written) in clean {
+            let video = StreamDropStats(
+                stream: camera, nominalFPS: videoRate, writtenFrames: frames, expectedSlots: frames,
+                droppedFrames: 0, boundaryIgnored: 0, thermalShed: 0, minDtMs: 0, medianDtMs: 0, maxDtMs: 0,
+                firstTHost: 0, lastTHost: span, reasons: [:]
+            )
+            var depth = video
+            depth.stream = stream
+            depth.nominalFPS = rate
+            depth.writtenFrames = written
+            depth.expectedSlots = written
+            depth.maxDtMs = 100
+            let health = HealthEvaluator.evaluate(.init(streamStats: [video, depth], mainStream: camera))
+            #expect(health.grade == .clean, "\(stream): \(written) frames at \(rate) Hz over \(span) s")
+        }
+    }
+
+    @Test("Half-rate depth follows written video frames when video drops 8%")
+    func depthAfterVideoDrops() {
+        for (camera, stream) in [("back", "room_depth"), ("scan", "scan_depth")] {
+            let video = StreamDropStats(
+                stream: camera, nominalFPS: 30, writtenFrames: 552, expectedSlots: 600,
+                droppedFrames: 48, boundaryIgnored: 0, thermalShed: 0, minDtMs: 33, medianDtMs: 33, maxDtMs: 67,
+                firstTHost: 0, lastTHost: 599 / 30, reasons: [:]
+            )
+            let depth = StreamDropStats(
+                stream: stream, nominalFPS: 15, writtenFrames: 276, expectedSlots: 276,
+                droppedFrames: 0, boundaryIgnored: 0, thermalShed: 0, minDtMs: 66, medianDtMs: 67, maxDtMs: 100,
+                firstTHost: 0, lastTHost: 598 / 30, reasons: [:]
+            )
+            let health = HealthEvaluator.evaluate(.init(streamStats: [video, depth], mainStream: camera))
+            #expect(health.issues.map(\.code) == ["dropped_frames"])
+        }
+    }
+
+    @Test("Unknown depth rate preserves the long-gap check and its thermal allowance")
+    func unknownDepthRateWithShedding() {
+        let video = StreamDropStats(
+            stream: "back", nominalFPS: 30, writtenFrames: 301, expectedSlots: 301,
+            droppedFrames: 0, boundaryIgnored: 0, thermalShed: 0, minDtMs: 33, medianDtMs: 33, maxDtMs: 34,
+            firstTHost: 0, lastTHost: 10, reasons: [:]
+        )
+        var depth = StreamDropStats(
+            stream: "room_depth", nominalFPS: 0, writtenFrames: 225, expectedSlots: 255,
+            droppedFrames: 30, boundaryIgnored: 0, thermalShed: 30, minDtMs: 33, medianDtMs: 33, maxDtMs: 2500,
+            firstTHost: 0, lastTHost: 10, reasons: [:]
+        )
+        let gap = HealthEvaluator.evaluate(.init(streamStats: [video, depth]))
+        #expect(gap.issues.map(\.code) == ["thermal_shed", "depth_gap"])
+        depth.maxDtMs = 2499
+        let covered = HealthEvaluator.evaluate(.init(streamStats: [video, depth]))
+        #expect(covered.issues.map(\.code) == ["thermal_shed"])
+    }
+
+    @Test("Depth counts drops and thermal shedding once and leaves existing gap and step-down warnings alone")
+    func depthCadenceAccounting() throws {
+        let video = StreamDropStats(
+            stream: "face", nominalFPS: 30, writtenFrames: 91, expectedSlots: 91,
+            droppedFrames: 0, boundaryIgnored: 0, thermalShed: 0, minDtMs: 33, medianDtMs: 33, maxDtMs: 34,
+            firstTHost: 0, lastTHost: 3, reasons: [:]
+        )
+        var depth = StreamDropStats(
+            stream: "face_depth", nominalFPS: 30, writtenFrames: 75, expectedSlots: 85,
+            droppedFrames: 10, boundaryIgnored: 0, thermalShed: 6, minDtMs: 33, medianDtMs: 33, maxDtMs: 67,
+            firstTHost: 0, lastTHost: 3, reasons: [:]
+        )
+        // Five unaccounted frames over exactly three seconds, in addition to four drops and six shed.
+        let slow = HealthEvaluator.evaluate(.init(streamStats: [video, depth], mainStream: "face"))
+        #expect(slow.grade == .drops)
+        #expect(slow.summary == "4 dropped frames")
+        let issue = try #require(slow.issues.first { $0.code == "depth_slow" })
+        #expect(issue.title == "Front depth ran slower than expected")
+        #expect(issue.detail == "75 frames at 25.0 Hz over 3.0 s of video. Expected about 90 frames at 30.0 Hz.")
+
+        depth.droppedFrames += 1
+        depth.expectedSlots += 1
+        let explained = HealthEvaluator.evaluate(.init(streamStats: [video, depth], mainStream: "face"))
+        #expect(explained.issues.map(\.code) == ["dropped_frames", "thermal_shed"])
+
+        depth.droppedFrames = 0
+        depth.thermalShed = 0
+        depth.expectedSlots = depth.writtenFrames
+        let stepped = HealthEvaluator.evaluate(.init(streamStats: [video, depth], missingDepthStreams: ["face_depth"]))
+        #expect(stepped.issues.map(\.code) == ["depth_step_down"])
+        depth.maxDtMs = 1500
+        let gap = HealthEvaluator.evaluate(.init(streamStats: [video, depth]))
+        #expect(gap.issues.map(\.code) == ["depth_gap"])
+    }
+
+    @MainActor
+    @Test("Stored drop counts outside the plausible range count as missing when a take is appended to")
+    func storedDropCounts() {
+        let huge = 4_611_686_018_427_387_904
+        let crafted = LiveWitnessBackend.storedDrops(in: ["drops_by_stream": ["a": huge, "b": huge, "face": 3]])
+        #expect(crafted.byStream == ["face": 3])
+        #expect(SafeNumber.add(crafted.legacyTotal, SafeNumber.sum((crafted.byStream ?? [:]).values)) == 3)
+
+        let legacy = LiveWitnessBackend.storedDrops(in: ["dropped": Int.max])
+        #expect(legacy.byStream == nil)
+        #expect(legacy.legacyTotal == 0)
+        #expect(LiveWitnessBackend.storedDrops(in: ["dropped": -4]).legacyTotal == 0)
+
+        let allImplausible = LiveWitnessBackend.storedDrops(in: ["dropped": 7, "drops_by_stream": ["a": huge]])
+        #expect(allImplausible.byStream == nil)
+        #expect(allImplausible.legacyTotal == 7)
+        let emptyMap = LiveWitnessBackend.storedDrops(in: ["dropped": 7, "drops_by_stream": [String: Int]()])
+        #expect(emptyMap.byStream == [:])
+
+        let normal = LiveWitnessBackend.storedDrops(in: ["dropped": 7, "drops_by_stream": ["back": 2, "room_depth": 5]])
+        #expect(normal.byStream == ["back": 2, "room_depth": 5])
+        #expect(normal.legacyTotal == 7)
     }
 }

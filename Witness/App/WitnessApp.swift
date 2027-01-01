@@ -238,7 +238,9 @@ struct WitnessApp: App {
         }
         #endif
         Self.configureInitialOnboarding(launch: initialStore.launch, router: initialRouter)
-        Self.configureOpeningMode(initialStore)
+        #if DEBUG || targetEnvironment(simulator)
+        initialStore.debugLaunchHold = initialStore.launch.launchHold
+        #endif
         _store = State(initialValue: initialStore)
         _router = State(initialValue: initialRouter)
     }
@@ -271,18 +273,6 @@ struct WitnessApp: App {
         }
     }
 
-    /// Opens straight in the mode the person chose. This runs before the camera starts, so nothing
-    /// switches on screen. Another camera needs no work here: its preset already carries it.
-    @MainActor
-    private static func configureOpeningMode(_ store: WitnessStore) {
-        #if DEBUG || targetEnvironment(simulator)
-        if store.launch.mode != nil || store.launch.setupMode != nil { return }
-        #endif
-        guard store.setupMode.openingMode == .scan else { return }
-        store.mode = .scan
-        store.scanSubmode = store.setupMode.openingScan(gear: store.gear) ?? .room
-    }
-
     /// Moves off a scan type this iPhone cannot run, once its hardware is known.
     @MainActor
     private func settleScanType() {
@@ -296,6 +286,7 @@ struct WitnessApp: App {
     var body: some Scene {
         WindowGroup {
             RootView(store: store, router: router)
+                .environment(\.explainerRearDepth, !store.didDiscoverGear || store.gear.laser)
                 .preferredColorScheme(.dark)
                 .tint(WT.ink)
                 .onAppear {
@@ -335,9 +326,7 @@ struct WitnessApp: App {
     }
 
     private var isAudioOnlyCaptureActive: Bool {
-        store.roomTone.phase == .countdown
-            || store.roomTone.phase == .recording
-            || store.isRecordingWildTrack
+        store.isRecordingWildTrack
             || store.irSnapshot.phase == .armed
             || store.irSnapshot.phase == .capturing
             || store.irSnapshot.phase == .analyzing
@@ -549,6 +538,12 @@ struct WitnessApp: App {
     #if DEBUG || targetEnvironment(simulator)
     @MainActor
     private func applyLaunchOptions(_ launch: LaunchOptions, backend: any WitnessBackend) async {
+        if let seconds = launch.launchHold, seconds.isFinite {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(seconds))
+                store.debugLaunchHold = nil
+            }
+        }
         // Orientation first so layout settles into the requested geometry.
         if let ori = launch.orientation?.lowercased() {
             switch ori {
@@ -654,7 +649,7 @@ struct WitnessApp: App {
             || (screen == "library" && launch.tab == "scripts")
         let waitsForLibrary = screen == "library" || screen == "recordings"
             || screen == "inspector" || screen == "detail" || screen == "result"
-            || screen == "export" || screen == "files" || waitsForScripts
+            || screen == "export" || screen == "files" || screen == "projects" || screen == "project" || waitsForScripts
         let needsLibrary = launch.seedDemo || waitsForLibrary || screen == "offload" || screen == "wifi"
         if launch.seedDemo {
             await backend.seedDemoBundlesIfNeeded(force: false)
@@ -785,8 +780,25 @@ struct WitnessApp: App {
                 if launch.tab == "scripts" {
                     router.openLibrary(filter: .scripts)
                 } else {
-                    UserDefaults.standard.set(launch.tab == "list", forKey: WitnessRouter.libraryListKey)
-                    router.openLibrary(filter: .all)
+                    let isList = launch.tab == "list"
+                    UserDefaults.standard.set(isList, forKey: WitnessRouter.libraryListKey)
+                    router.openLibrary(filter: isList || launch.tab == "all" ? .all : nil)
+                    await stageProjects(launch.tab)
+                }
+            case "projects":
+                // Set in memory, so a screenshot never changes where the next real take goes.
+                let startsNew = launch.tab?.contains("new") == true
+                store.activeProjectID = startsNew ? nil : ProjectPreview.project(in: store)?.id
+                ProjectPreview.stage(launch.tab, in: store)
+                router.openSheet(.projects)
+            case "project":
+                let wantsDay = launch.tab?.contains("day") == true
+                let day = store.projectSummaries.first(where: \.isImplicit)
+                if let summary = wantsDay ? day : ProjectPreview.project(in: store) {
+                    router.openProject(summary.id)
+                    await stageProjects(launch.tab)
+                } else {
+                    router.openLibrary()
                 }
             case "inspector", "detail", "result":
                 if let b = targetBundle {
@@ -813,17 +825,116 @@ struct WitnessApp: App {
                 router.openOffload(targetBundle)
             case "settings":
                 router.openSettings(launch.tab == "advanced" ? .advanced : nil)
-            case "feedback":
-                router.openFeedback()
+            #if DEBUG || targetEnvironment(simulator)
+            case "gallery":
+                router.debugGallery = launch.tab ?? "explainers"
+            #endif
             default:
                 break
             }
+        }
+
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("-previzstarting") {
+            store.previzStarting = true
+        } else if arguments.contains("-previz") {
+            backend.setPreviz(true)
+        }
+        // `-look filmic` picks a built-in look the way the picker does.
+        if let i = arguments.firstIndex(of: "-look"), i + 1 < arguments.count {
+            backend.selectLUT(filename: "builtin:\(arguments[i + 1])")
+        }
+        let dial = arguments.firstIndex(of: "-prodial").flatMap { arguments.dropFirst($0 + 1).first }
+        if dial != nil || arguments.contains("-prostrip") {
+            router.debugDial = dial
+            router.isProStripOn = true
+            // Only for this launch.
+            UserDefaults.standard.removeObject(forKey: WitnessRouter.proStripKey)
+        }
+
+        if let state = launch.cameraState {
+            // The simulated camera starts first, so it does not undo this.
+            try? await Task.sleep(for: .milliseconds(600))
+            await stageCameraState(state)
         }
 
         if launch.startRecording && !store.phase.isActivelyRecording && !router.showOnboarding {
             try? await Task.sleep(for: .milliseconds(250))
             backend.triggerPrimaryAction()
         }
+    }
+
+    /// `-camerastate <name>`: a state of `CameraState`, `lighter-one-camera`, `lighter-format`, `lighter-both`, `lighter-heat`,
+    /// `room-starting`, or `tracked-starting`, which waits for real: spinner, line, then the retry card.
+    /// `lighter-back` runs lighter with the back camera only. `quick-switch` ends a problem with the picture live,
+    /// then switches once for a moment. After the name, `+open` unfolds its explainer, `+take` adds the message
+    /// after a take, and `+late` waits 6 seconds first.
+    @MainActor
+    private func stageCameraState(_ words: String) async {
+        let parts = words.split(separator: "+").map(String.init)
+        let name = parts.first ?? ""
+        router.debugOpensExplainers = parts.contains("open")
+        if parts.contains("late") { try? await Task.sleep(for: .seconds(6)) }
+        if parts.contains("take"), let take = store.recordings.first {
+            store.postTakeBanner = PostTakeBanner(
+                recording: take,
+                health: TakeHealth(grade: .warn, summary: "The camera stopped during this take", issues: []),
+                expiresAt: Date().addingTimeInterval(30)
+            )
+        }
+        if let setup = LighterSetup.sample(name) {
+            store.lighterSetup = setup
+        } else if name == "lighter-back" {
+            hold {
+                let setup = store.isFront ? nil : LighterSetup.sample("lighter-one-camera")
+                if store.lighterSetup != setup { store.lighterSetup = setup }
+            }
+        } else if name == "quick-switch" {
+            store.isTrackedPreviewStarting = true
+            try? await Task.sleep(for: .seconds(1))
+            store.sessionProblem = SessionProblem(.cameraInUse)
+            // On a phone the session is not ready when a problem arrives, so the picture stays covered until the card.
+            try? await Task.sleep(for: .milliseconds(200))
+            store.isTrackedPreviewStarting = false
+            try? await Task.sleep(for: .seconds(2))
+            store.sessionProblem = nil
+            try? await Task.sleep(for: .seconds(1))
+            store.isTrackedPreviewStarting = true
+            try? await Task.sleep(for: .milliseconds(300))
+            store.isTrackedPreviewStarting = false
+        } else if name == "room-starting" {
+            store.scanSubmode = .room
+            store.mode = .scan
+            store.isRoomScanStarting = true
+        } else if name == "tracked-starting" {
+            hold {
+                if !store.isTrackedPreviewStarting { store.isTrackedPreviewStarting = true }
+            }
+        } else if case .problem(let problem) = CameraState.sample(name) {
+            store.sessionProblem = problem
+        } else if let wait = CameraState.sample(name) {
+            router.debugCameraState = wait
+            store.isTrackedPreviewStarting = true
+        }
+    }
+
+    /// Keeps a staged value, because every restart of the simulated camera undoes it.
+    @MainActor
+    private func hold(_ set: @escaping @MainActor () -> Void) {
+        Task { @MainActor in
+            while !Task.isCancelled {
+                set()
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
+
+    /// The Library refreshes as it opens, so a staged state goes in after that.
+    @MainActor
+    private func stageProjects(_ words: String?) async {
+        guard let words else { return }
+        try? await Task.sleep(for: .milliseconds(900))
+        ProjectPreview.stage(words, in: store)
     }
 
     /// The bar shown right after a take. Activating the script clears any bar, so this sets it last.
@@ -839,7 +950,6 @@ struct WitnessApp: App {
             recording: take,
             health: TakeHealth(grade: take.health, summary: take.healthSummary, issues: []),
             offerScanAfter: false,
-            offerRoomTone: false,
             expiresAt: Date().addingTimeInterval(30),
             scriptID: script.id,
             scriptTitle: script.title,
@@ -856,7 +966,6 @@ struct WitnessApp: App {
         case "cleanplate", "clean_plate", "plate": backend.selectHDRISubmode(.cleanPlate)
         case "360", "hdri": backend.selectHDRISubmode(.probe)
         case "ball", "charts": backend.selectHDRISubmode(.chart)
-        case "room_tone", "tone": backend.selectAudioSubmode(.roomTone)
         case "wildtrack", "wild_track": backend.selectAudioSubmode(.wild)
         case "clap", "sweep": backend.selectAudioSubmode(.ir)
         case "mics", "mic", "mixer": backend.selectAudioSubmode(.console)

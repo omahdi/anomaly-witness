@@ -143,6 +143,12 @@ struct ParsedScriptDocument: Equatable, Hashable, Sendable {
     var cues: [ScriptCue]
 
     static let empty = ParsedScriptDocument(paragraphs: [], displayWords: [], beats: [], cues: [])
+
+    /// First spoken paragraph, excluding headings and cues.
+    var openingPreview: String {
+        guard let first = paragraphs.first(where: { $0.startWordIndex < $0.endWordIndex }) else { return "" }
+        return displayWords[first.startWordIndex..<first.endWordIndex].joined(separator: " ")
+    }
 }
 
 // MARK: - Speech Model UI State
@@ -258,19 +264,7 @@ struct ScriptProject: Codable, Equatable, Hashable, Identifiable, Sendable {
     }
 
     /// Single-line opening preview taken from the first spoken text (excluding headings and cues).
-    var openingPreview: String {
-        let doc = parsed
-        for paragraph in doc.paragraphs where !paragraph.isHeading && !paragraph.isCueOnly {
-            let words = paragraph.segments.flatMap { seg -> [String] in
-                if case .spoken(let w, _) = seg { return w }
-                return []
-            }
-            if !words.isEmpty {
-                return words.joined(separator: " ")
-            }
-        }
-        return ""
-    }
+    var openingPreview: String { parsed.openingPreview }
 
     /// Beats parsed from `##` headings in `body`, or fallback labels from `beats` frontmatter.
     var resolvedBeats: [ScriptBeat] {
@@ -648,6 +642,8 @@ enum ScriptDocumentParser {
             }
 
             var cursor = trimmed.startIndex
+            // Nested opens share a closing bracket. endIndex means none remain on this line.
+            var nextClose = trimmed.startIndex
             while cursor < trimmed.endIndex {
                 guard let open = trimmed[cursor...].firstIndex(of: "[") else {
                     appendSpoken(trimmed[cursor...])
@@ -657,8 +653,11 @@ enum ScriptDocumentParser {
                     appendSpoken(trimmed[cursor..<open])
                 }
                 let afterOpen = trimmed.index(after: open)
-                if let close = trimmed[afterOpen...].firstIndex(of: "]") {
-                    let inside = trimmed[afterOpen..<close]
+                if nextClose <= open {
+                    nextClose = trimmed[afterOpen...].firstIndex(of: "]") ?? trimmed.endIndex
+                }
+                if nextClose < trimmed.endIndex {
+                    let inside = trimmed[afterOpen..<nextClose]
                     if !inside.contains("[") {
                         let cueText = inside.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !cueText.isEmpty {
@@ -668,7 +667,7 @@ enum ScriptDocumentParser {
                             segments.append(.cue(text: cueText, normalized: norm, wordIndex: wIdx))
                             hasCue = true
                         }
-                        cursor = trimmed.index(after: close)
+                        cursor = trimmed.index(after: nextClose)
                         continue
                     }
                 }
@@ -844,23 +843,27 @@ enum ScriptDocumentParser {
             }
         }
 
-        var bodyLines = Array(lines[bodyStartIndex...])
-        while let first = bodyLines.first, first.trimmingCharacters(in: .whitespaces).isEmpty {
-            bodyLines.removeFirst()
+        var bodyEndIndex = lines.endIndex
+        func isBlank(_ line: String) -> Bool {
+            line.isEmpty || line.trimmingCharacters(in: .whitespaces).isEmpty
         }
-        while let last = bodyLines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
-            bodyLines.removeLast()
+        func skipBlankLines() {
+            while bodyStartIndex < bodyEndIndex, isBlank(lines[bodyStartIndex]) {
+                bodyStartIndex += 1
+            }
+        }
+        skipBlankLines()
+        while bodyEndIndex > bodyStartIndex, isBlank(lines[bodyEndIndex - 1]) {
+            bodyEndIndex -= 1
         }
 
         // If no frontmatter title, promote a leading single `# Title` H1 (leaving `## Beat` intact).
-        if fmTitle == nil, let firstLine = bodyLines.first,
-           let heading = parseHeading(firstLine.trimmingCharacters(in: .whitespaces)),
+        if fmTitle == nil, bodyStartIndex < bodyEndIndex,
+           let heading = parseHeading(lines[bodyStartIndex].trimmingCharacters(in: .whitespaces)),
            heading.level == 1 {
             fmTitle = heading.title
-            bodyLines.removeFirst()
-            while let first = bodyLines.first, first.trimmingCharacters(in: .whitespaces).isEmpty {
-                bodyLines.removeFirst()
-            }
+            bodyStartIndex += 1
+            skipBlankLines()
         }
 
         let resolvedTitle: String = {
@@ -868,7 +871,7 @@ enum ScriptDocumentParser {
             return candidate.isEmpty ? "Untitled Script" : String(candidate.prefix(ScriptProject.maxTitleLength))
         }()
 
-        let body = bodyLines.joined(separator: "\n")
+        let body = lines[bodyStartIndex..<bodyEndIndex].joined(separator: "\n")
         return ScriptDraft(
             scriptID: fmID ?? fallbackID,
             title: resolvedTitle,
@@ -1193,12 +1196,19 @@ enum ScriptTakeHelper {
             }
     }
 
-    /// Next monotonic take number for `scriptID` (never collides with an existing higher take number).
+    /// Next monotonic take number, saturating at the largest supported value.
     static func nextTakeNumber(for scriptID: String, in recordings: [RecordingBundle]) -> Int {
-        let existing = recordings.filter { $0.scriptID == scriptID }
-        guard !existing.isEmpty else { return 1 }
-        let highest = existing.compactMap(\.scriptTakeNumber).max() ?? 0
-        return max(highest, existing.count) + 1
+        let valid = 1...999_999
+        var count = 0
+        var highest = 0
+        for recording in recordings where recording.scriptID == scriptID {
+            count += 1
+            if let number = recording.scriptTakeNumber, valid.contains(number) {
+                highest = max(highest, number)
+            }
+        }
+        let last = max(highest, count)
+        return last < valid.upperBound ? last + 1 : valid.upperBound
     }
 
     /// Default human-readable `info.json` title, e.g. `"Why Fake Backgrounds Look Fake · Take 2"`,

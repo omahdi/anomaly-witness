@@ -1,9 +1,68 @@
+import Darwin
 import Foundation
+
+/// Bundle paths can be replaced with links between a directory scan and a read or repair.
+enum BundleFile {
+    static func isDirectory(_ url: URL, orMissing: Bool = false) -> Bool {
+        guard url.isFileURL else { return false }
+        var info = stat()
+        guard Darwin.lstat(url.path, &info) == 0 else { return orMissing && errno == ENOENT }
+        return info.st_mode & S_IFMT == S_IFDIR
+    }
+
+    static func isRegular(_ url: URL, minBytes: Int64 = 0, maxBytes: Int = .max) -> Bool {
+        var info = stat()
+        return url.isFileURL && Darwin.lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+            && info.st_size >= minBytes && info.st_size <= maxBytes
+    }
+
+    /// Only a confirmed non-directory parent or non-regular file is safe to skip.
+    /// A failed lookup can mean a missing file or a disconnected drive.
+    static func hasUnexpectedType(_ url: URL) -> Bool {
+        var info = stat()
+        guard url.isFileURL, Darwin.lstat(url.deletingLastPathComponent().path, &info) == 0 else { return false }
+        if info.st_mode & S_IFMT != S_IFDIR { return true }
+        return Darwin.lstat(url.path, &info) == 0 && info.st_mode & S_IFMT != S_IFREG
+    }
+
+    /// Check the opened descriptor, without blocking on FIFOs or truncating before validation.
+    static func openRegular(_ url: URL, flags: Int32 = O_RDONLY, maxBytes: Int? = nil) throws -> FileHandle {
+        guard url.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
+        guard isDirectory(url.deletingLastPathComponent(), orMissing: true) else { throw CocoaError(.fileReadNoPermission) }
+        let fd = Darwin.open(url.path, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o666)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            Darwin.close(fd)
+            throw CocoaError(.fileReadUnknown)
+        }
+        // In-place journal and CSV repairs must not change another hard link's contents.
+        if flags & O_ACCMODE != O_RDONLY, info.st_nlink > 1 {
+            Darwin.close(fd)
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        if let maxBytes, info.st_size > maxBytes {
+            Darwin.close(fd)
+            throw CocoaError(.fileReadTooLarge)
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    static func readUTF8(_ url: URL) -> String? {
+        guard let handle = try? openRegular(url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.readToEnd() else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}
 
 /// Safe, deterministic JSON I/O and collision-free `.witness` bundle folder creation.
 /// Recursively sanitizes `NaN`/`Inf` (logging a warning instead of silently dropping the file)
 /// and omits `nil` optionals / `NSNull` dictionary entries for compatibility with strict JSON readers.
 enum SafeJSON {
+    // The clock report holds up to 14,400 anchors (a few MiB); scripts start at <= 1 MiB.
+    static let maxReadBytes = 16 * 1024 * 1024
+
     enum Error: Swift.Error, LocalizedError {
         case invalidTopLevel
         case encodingFailed(String)
@@ -150,6 +209,17 @@ enum SafeJSON {
         if pretty, payload.last != 0x0A { payload.append(0x0A) }
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard BundleFile.isDirectory(dir) else { throw CocoaError(.fileWriteNoPermission) }
+        // Some read-modify-write callers fall back to an empty dictionary after a failed read.
+        // Never let that replace a file rejected by the read limits.
+        var info = stat()
+        if Darwin.lstat(url.path, &info) == 0 {
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_size <= maxReadBytes else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        } else if errno != ENOENT {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
         try payload.write(to: url, options: .atomic)
     }
 
@@ -226,11 +296,27 @@ enum SafeJSON {
         return false
     }
 
+    static func readData(from url: URL, maxBytes: Int = SafeJSON.maxReadBytes) throws -> Data {
+        let handle = try BundleFile.openRegular(url, maxBytes: maxBytes)
+        defer { try? handle.close() }
+        return try readData(from: handle, maxBytes: maxBytes)
+    }
+
+    static func readData(from handle: FileHandle, maxBytes: Int) throws -> Data {
+        var data = Data()
+        // Bound the actual read too, in case the file grows after fstat.
+        while let chunk = try handle.read(upToCount: min(65_536, maxBytes + 1 - data.count)), !chunk.isEmpty {
+            data.append(chunk)
+            guard data.count <= maxBytes else { throw CocoaError(.fileReadTooLarge) }
+        }
+        return data
+    }
+
     /// Reads a JSON object dictionary while distinguishing missing files, read/permission errors, and parse errors.
     static func readDictionaryResult(from url: URL) -> DictionaryReadResult {
         let data: Data
         do {
-            data = try Data(contentsOf: url)
+            data = try readData(from: url)
         } catch {
             return isNoSuchFile(error) ? .missing : .readError(error)
         }
@@ -246,12 +332,12 @@ enum SafeJSON {
     }
 
     static func readDictionary(from url: URL) -> [String: Any]? {
-        guard let d = try? Data(contentsOf: url) else { return nil }
-        return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
+        guard case .value(let dict) = readDictionaryResult(from: url) else { return nil }
+        return dict
     }
 
     static func readDecodable<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
-        guard let d = try? Data(contentsOf: url) else { return nil }
+        guard let d = try? readData(from: url) else { return nil }
         return try? JSONDecoder().decode(T.self, from: d)
     }
 
@@ -315,4 +401,67 @@ enum SafeJSON {
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f
     }()
+}
+
+// MARK: - Untrusted numbers
+
+/// Conversions and sums for numbers read from files a person or another app can edit.
+/// `Int(_: Double)` and `+` trap on NaN, infinity and out-of-range values; these never do.
+/// Readers treat a rejected value as missing: they never trap on it and never rewrite the file because of it.
+enum SafeNumber {
+    /// Frame, drop and row counts: 100 million is about 38 days at 30 fps.
+    static let countRange = 0...100_000_000
+    /// Durations and time offsets in seconds: about 115 days.
+    static let secondsRange = 0.0...1.0e7
+    /// Frame rates a camera can report.
+    static let fpsRange = 0.5...1000.0
+    /// Image width or height in pixels.
+    static let pixelRange = 1...65_536
+
+    /// The rounded value when `x` is finite and the result lies in `range`; otherwise nil.
+    static func int(_ x: Double, in range: ClosedRange<Int> = Int.min...Int.max) -> Int? {
+        guard x.isFinite, let v = Int(exactly: x.rounded()), range.contains(v) else { return nil }
+        return v
+    }
+
+    /// `value` when it lies in `range`; otherwise nil.
+    static func int(_ value: Int, in range: ClosedRange<Int>) -> Int? {
+        range.contains(value) ? value : nil
+    }
+
+    /// The rounded value pinned into `range`. NaN maps to the lower bound.
+    static func clampedInt(_ x: Double, to range: ClosedRange<Int>) -> Int {
+        guard !x.isNaN else { return range.lowerBound }
+        if x <= Double(range.lowerBound) { return range.lowerBound }
+        if x >= Double(range.upperBound) { return range.upperBound }
+        return min(max(Int(x.rounded()), range.lowerBound), range.upperBound)
+    }
+
+    /// `x` when it is finite and inside `range`; otherwise nil.
+    static func double(_ x: Double, in range: ClosedRange<Double>) -> Double? {
+        x.isFinite && range.contains(x) ? x : nil
+    }
+
+    /// Saturating addition.
+    static func add(_ a: Int, _ b: Int) -> Int {
+        let (sum, overflow) = a.addingReportingOverflow(b)
+        return overflow ? (b < 0 ? Int.min : Int.max) : sum
+    }
+
+    /// Saturating subtraction.
+    static func subtract(_ a: Int, _ b: Int) -> Int {
+        let (difference, overflow) = a.subtractingReportingOverflow(b)
+        return overflow ? (b > 0 ? Int.min : Int.max) : difference
+    }
+
+    /// Saturating multiplication.
+    static func multiply(_ a: Int, _ b: Int) -> Int {
+        let (product, overflow) = a.multipliedReportingOverflow(by: b)
+        return overflow ? ((a < 0) != (b < 0) ? Int.min : Int.max) : product
+    }
+
+    /// Saturating sum of a sequence.
+    static func sum<S: Sequence>(_ values: S) -> Int where S.Element == Int {
+        values.reduce(0, add)
+    }
 }

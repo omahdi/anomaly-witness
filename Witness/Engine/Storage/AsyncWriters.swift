@@ -460,6 +460,34 @@ final class AsyncBinaryWriter: @unchecked Sendable {
 /// strip each 4-byte trailer and concatenate frames. NEVER advances `offset` or writes a CSV row
 /// if compression or the `.bin` write fails.
 final class DepthBufferFile: @unchecked Sendable {
+    enum CaptureSource: String, Sendable {
+        case lidar = "room_depth"
+        case trueDepth = "face_depth"
+        case stereo = "room_disparity"
+
+        func provenance(accuracy: AVDepthData.Accuracy, quality: AVDepthData.Quality, filtered: Bool) -> [String: Any] {
+            var fields: [String: Any] = ["filtered": filtered]
+            switch self {
+            case .lidar: fields["source"] = "lidar"
+            case .trueDepth: fields["source"] = "truedepth"
+            case .stereo:
+                fields["source"] = "stereo_dual_wide"
+                fields["unit"] = "1/m"
+            }
+            switch accuracy {
+            case .absolute: fields["accuracy"] = "absolute"
+            case .relative: fields["accuracy"] = "relative"
+            @unknown default: break
+            }
+            switch quality {
+            case .high: fields["quality"] = "high"
+            case .low: fields["quality"] = "low"
+            @unknown default: break
+            }
+            return fields
+        }
+    }
+
     enum ElementType: String, Sendable {
         case u8
         case f16
@@ -479,6 +507,7 @@ final class DepthBufferFile: @unchecked Sendable {
     let binURL: URL
     let csvURL: URL
     let forceF16Metres: Bool
+    var isStereoDisparity: Bool { name == CaptureSource.stereo.rawValue }
 
     private static let maxPendingBytes = 32 * 1024 * 1024
     private static let maxPendingFrames = 128
@@ -499,6 +528,7 @@ final class DepthBufferFile: @unchecked Sendable {
     private var pendingFrames: Int = 0
     private var closed = false
     private var wroteCalibration = false
+    private var firstProvenance: [String: Any] = [:]
     private var _lastError: Error?
     var lastError: Error? { lock.withLock { _lastError } ?? index.lastError }
 
@@ -531,7 +561,16 @@ final class DepthBufferFile: @unchecked Sendable {
     var count: Int { lock.withLock { frameCount + pendingFrames } }
     var bytesWritten: Int64 { lock.withLock { offset } + index.bytesWritten }
 
-    /// Encodes and writes an `AVDepthData` frame (converted to `DepthFloat16` metres when `forceF16Metres` is true or disparity is supplied).
+    /// The first delivered frame can precede the first usable calibration or accepted write.
+    func noteFirstFrame(accuracy: AVDepthData.Accuracy, quality: AVDepthData.Quality, filtered: Bool) {
+        guard let source = CaptureSource(rawValue: name) else { return }
+        let fields = source.provenance(accuracy: accuracy, quality: quality, filtered: filtered)
+        lock.withLock {
+            if firstProvenance.isEmpty { firstProvenance = fields }
+        }
+    }
+
+    /// Only `room_disparity` retains native disparity; existing streams keep their metric conversion.
     /// Also saves `<name>_camera.json` once if `calibrationCard` is provided.
     @discardableResult
     func append(
@@ -541,7 +580,10 @@ final class DepthBufferFile: @unchecked Sendable {
         onComplete: (@Sendable (Bool) -> Void)? = nil
     ) -> Bool {
         let converted: AVDepthData
-        if forceF16Metres {
+        if isStereoDisparity {
+            guard depthData.depthDataType == kCVPixelFormatType_DisparityFloat16, !depthData.isDepthDataFiltered else { return false }
+            converted = depthData
+        } else if forceF16Metres {
             converted = depthData.depthDataType == kCVPixelFormatType_DepthFloat16
                 ? depthData
                 : depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat16)
@@ -554,16 +596,20 @@ final class DepthBufferFile: @unchecked Sendable {
         }
 
         let ok = append(pixelBuffer: converted.depthDataMap, tHost: tHost, onComplete: onComplete)
+        if ok, isStereoDisparity, lock.withLock({ firstProvenance.isEmpty }) {
+            noteFirstFrame(accuracy: depthData.depthDataAccuracy, quality: depthData.depthDataQuality, filtered: depthData.isDepthDataFiltered)
+        }
         if ok, let cal = depthData.cameraCalibrationData, let cardFn = calibrationCard {
-            let shouldWrite = lock.withLock { () -> Bool in
-                if wroteCalibration { return false }
+            let provenance = lock.withLock { () -> [String: Any]? in
+                if wroteCalibration { return nil }
                 wroteCalibration = true
-                return true
+                return firstProvenance
             }
-            if shouldWrite {
+            if let provenance {
                 let calURL = directory.appending(path: "\(name)_camera.json")
                 do {
-                    var payload = try SafeJSON.data(from: cardFn(cal), pretty: true)
+                    let card = cardFn(cal).merging(provenance) { existing, _ in existing }
+                    var payload = try SafeJSON.data(from: card, pretty: true)
                     if payload.last != 0x0A { payload.append(0x0A) }
                     let finalPayload = payload
                     lock.withLock {
@@ -595,6 +641,7 @@ final class DepthBufferFile: @unchecked Sendable {
     ) -> Bool {
         guard tHost.isFinite else { return false }
         let fmt = CVPixelBufferGetPixelFormatType(pb)
+        if isStereoDisparity, fmt != kCVPixelFormatType_DisparityFloat16 { return false }
         let w = CVPixelBufferGetWidth(pb)
         let h = CVPixelBufferGetHeight(pb)
         guard w > 0, h > 0 else { return false }
@@ -613,7 +660,7 @@ final class DepthBufferFile: @unchecked Sendable {
             return false
         }
 
-        let needsConvert = (forceF16Metres && srcElem != .u8 && (srcElem != .f16 || isDisparity)) || isDisparity
+        let needsConvert = !isStereoDisparity && (isDisparity || (forceF16Metres && srcElem == .f32))
         let outElem: ElementType = needsConvert ? ((forceF16Metres || srcElem == .f16) ? .f16 : .f32) : srcElem
         let (px, ov1) = w.multipliedReportingOverflow(by: h)
         guard !ov1 else { return false }
@@ -750,6 +797,7 @@ final class DepthBufferFile: @unchecked Sendable {
     /// Encodes and writes already-packed raw bytes (`f16`, `f32`, or `u8`) serialized on `ioQueue`.
     @discardableResult
     func appendRaw(_ data: Data, width: Int, height: Int, type: ElementType, tHost: Double) -> Bool {
+        guard !isStereoDisparity || type == .f16 else { return false }
         guard width > 0, height > 0, tHost.isFinite else { return false }
         let (px, ov1) = width.multipliedReportingOverflow(by: height)
         guard !ov1 else { return false }
@@ -818,7 +866,9 @@ final class DepthBufferFile: @unchecked Sendable {
             return nil
         }
 
-        let row = "\(curFrame),\(WitnessCSV.fmt(tHost, decimals: 6)),\(curOffset),\(encoded),\(width),\(height),\(type.rawValue)"
+        // Keep relative disparity out of the metric reader's ElementType vocabulary.
+        let indexType = isStereoDisparity ? "disparity_f16" : type.rawValue
+        let row = "\(curFrame),\(WitnessCSV.fmt(tHost, decimals: 6)),\(curOffset),\(encoded),\(width),\(height),\(indexType)"
         guard index.appendRawRow(row) else {
             // Rewind file length and cursor back to prior offset if CSV rejected row.
             try? h.truncate(atOffset: UInt64(curOffset))
@@ -841,6 +891,11 @@ final class DepthBufferFile: @unchecked Sendable {
 
     private func finishBinOnQueue() {
         guard let h = binHandle else { return }
+        // AVDepthData.cameraCalibrationData is optional, even on an otherwise valid stream.
+        let fallback = lock.withLock { !wroteCalibration && frameCount > 0 ? firstProvenance : [:] }
+        if !fallback.isEmpty {
+            SafeJSON.write(fallback, to: directory.appending(path: "\(name)_camera.json"))
+        }
         do {
             try h.synchronize()
         } catch {

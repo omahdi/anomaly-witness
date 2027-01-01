@@ -1,2305 +1,1322 @@
+import CoreMotion
 import MetalKit
 import QuartzCore
 import SwiftUI
 import UIKit
 import simd
 
-struct OnboardingSceneView: View {
-    var step: Int = 0
+/// The layers of a recording, as the onboarding scene can light them.
+struct OnboardingLayers: OptionSet, Equatable, Sendable {
+    let rawValue: Int
+    static let cameras = OnboardingLayers(rawValue: 1 << 0)
+    static let depth = OnboardingLayers(rawValue: 1 << 1)
+    static let frontDepth = OnboardingLayers(rawValue: 1 << 2)
+    static let motion = OnboardingLayers(rawValue: 1 << 3)
+    static let sound = OnboardingLayers(rawValue: 1 << 4)
+    static let lens = OnboardingLayers(rawValue: 1 << 5)
+}
 
+/// What SwiftUI asks of the scene. The scene works out how to get there from wherever it is.
+struct OnboardingSceneState: Equatable {
+    var step: OnboardingStep = .welcome
+    var layers: OnboardingLayers = []
+    /// `nil` until this iPhone's hardware has been read.
+    var hasLiDAR: Bool?
+    /// Where the subject may sit, in points. Text owns the rest.
+    var stage: CGRect = .zero
+    /// The drawing fades out along this edge, in points, so text sits on black.
+    var textEdge: CGFloat = 0
+    var textIsBeside = false
+    /// Close the shutter, then open it on whatever is underneath.
+    var isReleasingShutter = false
+    #if DEBUG || targetEnvironment(simulator)
+    /// Holds the view turned as if by a drag, for screenshots.
+    var debugLook: SIMD2<Float>?
+    #endif
+}
+
+/// The onboarding set, drawn in Metal. Drag to look around; it follows the phone's tilt too.
+struct OnboardingSceneView: View {
+    let state: OnboardingSceneState
+    /// Whether there is a picture behind the shutter to open on. Asked while it is shut.
+    var isCameraLive: () -> Bool = { true }
+    var onShutterClosed: () -> Void = {}
+    var onShutterOpened: () -> Void = {}
+
+    private static let hasMetal = MTLCreateSystemDefaultDevice() != nil
+
+    @State private var isUnavailable = !Self.hasMetal
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
-    init(step: Int = 0) {
-        self.step = step
-    }
-
     var body: some View {
-        OnboardingMetalRepresentable(
-            step: step,
-            reduceMotion: reduceMotion,
-            isBackgrounded: scenePhase == .background
-        )
-        .background(Color.black)
-        .allowsHitTesting(false)
+        Group {
+            if isUnavailable {
+                OnboardingStillDrawing(state: state)
+                    .onChange(of: state.isReleasingShutter) { _, releasing in
+                        guard releasing else { return }
+                        onShutterClosed()
+                        Task { @MainActor in
+                            // Once the viewfinder is in place.
+                            try? await Task.sleep(for: .milliseconds(50))
+                            onShutterOpened()
+                        }
+                    }
+            } else {
+                OnboardingMetalView(
+                    state: state,
+                    reduceMotion: reduceMotion,
+                    isBackgrounded: scenePhase == .background,
+                    isCameraLive: isCameraLive,
+                    onShutterClosed: onShutterClosed,
+                    onShutterOpened: onShutterOpened,
+                    onUnavailable: { isUnavailable = true }
+                )
+            }
+        }
         .accessibilityHidden(true)
     }
 }
 
-// MARK: - UIViewRepresentable Bridge
+// MARK: - Bridge
 
-private struct OnboardingMetalRepresentable: UIViewRepresentable {
-    let step: Int
+private struct OnboardingMetalView: UIViewRepresentable {
+    let state: OnboardingSceneState
     let reduceMotion: Bool
     let isBackgrounded: Bool
+    let isCameraLive: () -> Bool
+    let onShutterClosed: () -> Void
+    let onShutterOpened: () -> Void
+    let onUnavailable: () -> Void
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(
-            step: step,
-            reduceMotion: reduceMotion,
-            isBackgrounded: isBackgrounded
-        )
-    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> OnboardingMTKView {
-        let device = MTLCreateSystemDefaultDevice()
-        let view = OnboardingMTKView(frame: .zero, device: device)
-        view.isOpaque = true
-        view.backgroundColor = .black
-        view.isUserInteractionEnabled = false
-        view.isAccessibilityElement = false
-        view.accessibilityElementsHidden = true
+        let view = OnboardingMTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        view.backgroundColor = .clear
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .depth32Float
+        view.depthStencilStorageMode = .memoryless
+        view.sampleCount = view.device?.supportsTextureSampleCount(4) == true ? 4 : 1
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        view.clearDepth = 1.0
         view.framebufferOnly = true
-        view.autoResizeDrawable = true
-        view.preferredFramesPerSecond = 60
+        view.isPaused = true
+        view.enableSetNeedsDisplay = false
+        view.delegate = context.coordinator
+        view.isAccessibilityElement = false
+        view.accessibilityElementsHidden = true
 
-        if let device {
-            let sampleCount = device.supportsTextureSampleCount(4) ? 4 : 1
-            view.sampleCount = sampleCount
-            context.coordinator.configureRenderer(
-                device: device,
-                colorFormat: view.colorPixelFormat,
-                depthFormat: view.depthStencilPixelFormat,
-                sampleCount: sampleCount
-            )
-        }
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pan(_:)))
+        pan.maximumNumberOfTouches = 1
+        view.addGestureRecognizer(pan)
 
         let coordinator = context.coordinator
-        coordinator.attach(view: view)
-        view.delegate = coordinator
-        view.onWindowChange = { [weak view, weak coordinator] in
-            guard let view, let coordinator else { return }
-            coordinator.syncPlaybackState(for: view, forceRedraw: true)
-        }
-
-        coordinator.syncPlaybackState(for: view, forceRedraw: true)
+        view.onWindowChange = { [weak coordinator] in coordinator?.syncPlayback() }
+        coordinator.start(view: view, onUnavailable: onUnavailable)
         return view
     }
 
-    func updateUIView(_ uiView: OnboardingMTKView, context: Context) {
-        context.coordinator.update(
-            step: step,
-            reduceMotion: reduceMotion,
-            isBackgrounded: isBackgrounded,
-            in: uiView
-        )
+    func updateUIView(_ view: OnboardingMTKView, context: Context) {
+        context.coordinator.isCameraLive = isCameraLive
+        context.coordinator.onShutterClosed = onShutterClosed
+        context.coordinator.onShutterOpened = onShutterOpened
+        context.coordinator.update(state: state, reduceMotion: reduceMotion, isBackgrounded: isBackgrounded)
     }
 
-    static func dismantleUIView(_ uiView: OnboardingMTKView, coordinator: Coordinator) {
-        uiView.isPaused = true
-        uiView.enableSetNeedsDisplay = false
-        uiView.onWindowChange = nil
-        uiView.delegate = nil
-        coordinator.teardown()
+    static func dismantleUIView(_ view: OnboardingMTKView, coordinator: Coordinator) {
+        view.isPaused = true
+        view.delegate = nil
+        view.onWindowChange = nil
+        coordinator.stop()
     }
 
     @MainActor
     final class Coordinator: NSObject, MTKViewDelegate {
-        private static let heroTime: Double = 3.2
+        var isCameraLive: () -> Bool = { true }
+        var onShutterClosed: () -> Void = {}
+        var onShutterOpened: () -> Void = {}
 
-        private weak var hostView: OnboardingMTKView?
+        private weak var view: OnboardingMTKView?
         private var renderer: OnboardingRenderer?
-        private var targetStep: Float
-        private var currentStep: Float
-        private var stepVelocity: Float = 0
-        private var reduceMotion: Bool
-        private var isBackgrounded: Bool
-        private var isAppBackgrounded: Bool
-        private var elapsedTime: Double
-        private var lastTimestamp: CFTimeInterval?
-        nonisolated(unsafe) private var lifecycleObservers: [NSObjectProtocol] = []
+        private var director = OnboardingDirector()
+        private let tilt = OnboardingTilt()
+        private var reduceMotion = false
+        private var isBackgrounded = false
+        private var lastTime: CFTimeInterval?
+        private var didReportClosed = false
+        private var didReportOpened = false
 
-        private var effectivelyBackgrounded: Bool {
-            isBackgrounded || isAppBackgrounded || UIApplication.shared.applicationState == .background
-        }
-
-        init(step: Int, reduceMotion: Bool, isBackgrounded: Bool) {
-            let clamped = Self.clampStep(step)
-            self.targetStep = clamped
-            self.currentStep = clamped
-            self.reduceMotion = reduceMotion
-            self.isBackgrounded = isBackgrounded
-            self.isAppBackgrounded = (UIApplication.shared.applicationState == .background)
-            self.elapsedTime = reduceMotion ? Self.heroTime : 0
-            super.init()
-        }
-
-        deinit {
-            let nc = NotificationCenter.default
-            for token in lifecycleObservers {
-                nc.removeObserver(token)
+        func start(view: OnboardingMTKView, onUnavailable: @escaping () -> Void) {
+            self.view = view
+            guard let device = view.device else { return }
+            let format = view.colorPixelFormat, depth = view.depthStencilPixelFormat, samples = view.sampleCount
+            // The set and its pipelines are made off the main thread, so the first frame of text never waits.
+            Task { @MainActor [weak self] in
+                let made = await Task.detached(priority: .userInitiated) {
+                    OnboardingRenderer(device: device, colorFormat: format, depthFormat: depth, sampleCount: samples)
+                }.value
+                guard let self, self.view != nil else { return }
+                guard let made else { return onUnavailable() }
+                self.renderer = made
+                self.syncPlayback()
             }
         }
 
-        func attach(view: OnboardingMTKView) {
-            hostView = view
-            isAppBackgrounded = (UIApplication.shared.applicationState == .background)
-            removeLifecycleObservers()
-            let nc = NotificationCenter.default
-            let bg = nc.addObserver(
-                forName: UIApplication.didEnterBackgroundNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.isAppBackgrounded = true
-                    if let view = self.hostView {
-                        self.syncPlaybackState(for: view, forceRedraw: false)
-                    }
-                }
-            }
-            let fg = nc.addObserver(
-                forName: UIApplication.willEnterForegroundNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.isAppBackgrounded = false
-                    if let view = self.hostView {
-                        self.syncPlaybackState(for: view, forceRedraw: true)
-                    }
-                }
-            }
-            let active = nc.addObserver(
-                forName: UIApplication.didBecomeActiveNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    let wasBg = self.isAppBackgrounded
-                    self.isAppBackgrounded = false
-                    if let view = self.hostView {
-                        let wasSuspended = view.isPaused && !view.enableSetNeedsDisplay
-                        if wasBg || wasSuspended {
-                            self.syncPlaybackState(for: view, forceRedraw: true)
-                        }
-                    }
-                }
-            }
-            lifecycleObservers = [bg, fg, active]
-        }
-
-        private func removeLifecycleObservers() {
-            guard !lifecycleObservers.isEmpty else { return }
-            let nc = NotificationCenter.default
-            for token in lifecycleObservers {
-                nc.removeObserver(token)
-            }
-            lifecycleObservers.removeAll()
-        }
-
-        func configureRenderer(
-            device: MTLDevice,
-            colorFormat: MTLPixelFormat,
-            depthFormat: MTLPixelFormat,
-            sampleCount: Int
-        ) {
-            renderer = OnboardingRenderer(
-                device: device,
-                colorFormat: colorFormat,
-                depthFormat: depthFormat,
-                sampleCount: sampleCount
-            )
-        }
-
-        func update(
-            step: Int,
-            reduceMotion: Bool,
-            isBackgrounded: Bool,
-            in view: OnboardingMTKView
-        ) {
-            let newTarget = Self.clampStep(step)
-            let stepChanged = abs(newTarget - targetStep) > 1e-5
-            let motionChanged = reduceMotion != self.reduceMotion
-            let backgroundChanged = isBackgrounded != self.isBackgrounded
-
-            targetStep = newTarget
-            self.reduceMotion = reduceMotion
-            self.isBackgrounded = isBackgrounded
-
-            if reduceMotion {
-                currentStep = targetStep
-                stepVelocity = 0
-                elapsedTime = Self.heroTime
-                lastTimestamp = nil
-            } else if motionChanged || backgroundChanged {
-                lastTimestamp = nil
-            }
-
-            if stepChanged || motionChanged || backgroundChanged {
-                syncPlaybackState(for: view, forceRedraw: stepChanged || motionChanged || !isBackgrounded)
-            }
-        }
-
-        func syncPlaybackState(for view: OnboardingMTKView, forceRedraw: Bool) {
-            guard renderer != nil else {
-                view.isPaused = true
-                view.enableSetNeedsDisplay = false
-                return
-            }
-
-            hostView = view
-            if effectivelyBackgrounded || view.window == nil {
-                view.isPaused = true
-                view.enableSetNeedsDisplay = false
-                lastTimestamp = nil
-                return
-            }
-
-            if reduceMotion {
-                view.isPaused = true
-                view.enableSetNeedsDisplay = true
-                lastTimestamp = nil
-                if forceRedraw {
-                    view.setNeedsDisplay()
-                }
-            } else {
-                let wasPaused = view.isPaused
-                view.enableSetNeedsDisplay = false
-                view.isPaused = false
-                if wasPaused {
-                    lastTimestamp = nil
-                }
-            }
-        }
-
-        func teardown() {
-            removeLifecycleObservers()
-            hostView = nil
+        func stop() {
+            tilt.stop()
+            view = nil
             renderer = nil
-            lastTimestamp = nil
+        }
+
+        func update(state: OnboardingSceneState, reduceMotion: Bool, isBackgrounded: Bool) {
+            self.isBackgrounded = isBackgrounded
+            self.reduceMotion = reduceMotion
+            director.request(state, still: reduceMotion)
+            syncPlayback()
+        }
+
+        /// Runs only while on screen. With Reduce Motion it runs just long enough to fade between stills.
+        func syncPlayback() {
+            guard let view else { return }
+            let runs = renderer != nil && view.window != nil && !isBackgrounded && !director.isFinished
+                && !(reduceMotion && director.isSettled)
+            if let screen = view.window?.windowScene?.screen {
+                let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+                view.preferredFramesPerSecond = hot ? min(60, screen.maximumFramesPerSecond) : screen.maximumFramesPerSecond
+            }
+            if runs, !reduceMotion { tilt.start() } else { tilt.stop() }
+            guard view.isPaused == runs else { return }
+            lastTime = nil
+            view.isPaused = !runs
+        }
+
+        @objc func pan(_ gesture: UIPanGestureRecognizer) {
+            guard !reduceMotion, let view = gesture.view else { return }
+            let velocity = gesture.velocity(in: view)
+            switch gesture.state {
+            case .began:
+                gesture.setTranslation(.zero, in: view)
+                director.beginDrag()
+            case .changed:
+                let move = gesture.translation(in: view)
+                director.drag(by: SIMD2(Float(move.x), Float(move.y)))
+            default:
+                director.endDrag(velocity: SIMD2(Float(velocity.x), Float(velocity.y)))
+            }
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-            guard size.width >= 1, size.height >= 1 else { return }
-            if reduceMotion && !effectivelyBackgrounded && view.window != nil {
-                view.setNeedsDisplay()
-            }
+            director.needsRedraw()
+            syncPlayback()
         }
 
         func draw(in view: MTKView) {
-            guard !effectivelyBackgrounded, let renderer else { return }
-            let drawableSize = view.drawableSize
-            guard drawableSize.width >= 1, drawableSize.height >= 1 else { return }
+            guard let renderer, view.drawableSize.width >= 1, view.bounds.width >= 1 else { return }
+            let now = CACurrentMediaTime()
+            let dt = lastTime.map { Float(min(max(now - $0, 0), 0.05)) } ?? 0
+            lastTime = now
 
-            let time: Double
-            if reduceMotion {
-                time = Self.heroTime
-                currentStep = targetStep
-                stepVelocity = 0
-            } else {
-                let now = CACurrentMediaTime()
-                let dt: Double
-                if let last = lastTimestamp {
-                    dt = min(max(now - last, 0), 0.1)
-                } else {
-                    dt = 0
-                }
-                lastTimestamp = now
-                elapsedTime += dt
-                advanceStepSpring(dt: Float(dt))
-                time = elapsedTime
+            director.tilt = reduceMotion ? .zero : tilt.read(dt: dt)
+            director.isCameraLive = director.isShut && isCameraLive()
+            director.step(dt: dt, size: view.bounds.size, path: renderer.room.cameraPath)
+            if director.hasShut, view.clearColor.alpha > 0 {
+                view.isOpaque = false
+                view.layer.isOpaque = false
+                view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
             }
+            renderer.render(director, in: view)
 
-            let displayScale = Float(
-                view.window?.windowScene?.screen.scale ?? max(1, view.traitCollection.displayScale)
-            )
-            renderer.render(
-                in: view,
-                time: time,
-                stepProgress: currentStep,
-                reduceMotion: reduceMotion,
-                displayScale: displayScale
-            )
-        }
-
-        private func advanceStepSpring(dt: Float) {
-            guard dt > 0 else { return }
-            let omega: Float = 6.2
-            let displacement = currentStep - targetStep
-            if abs(displacement) < 1e-4 && abs(stepVelocity) < 1e-4 {
-                currentStep = targetStep
-                stepVelocity = 0
-                return
+            if director.hasShut, !didReportClosed {
+                didReportClosed = true
+                onShutterClosed()
             }
-            let decay = exp(-omega * dt)
-            let temp = (stepVelocity + omega * displacement) * dt
-            currentStep = targetStep + (displacement + temp) * decay
-            stepVelocity = (stepVelocity - omega * temp) * decay
-        }
-
-        private static func clampStep(_ step: Int) -> Float {
-            Float(min(max(step, 0), 1))
+            if director.isFinished, !didReportOpened {
+                didReportOpened = true
+                onShutterOpened()
+            }
+            if director.isFinished || (reduceMotion && director.isSettled) { syncPlayback() }
         }
     }
 }
 
 private final class OnboardingMTKView: MTKView {
     var onWindowChange: (() -> Void)?
-    private var lastBoundsSize: CGSize = .zero
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
         onWindowChange?()
     }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        if bounds.size != lastBoundsSize {
-            lastBoundsSize = bounds.size
-            if isPaused && enableSetNeedsDisplay && window != nil && bounds.width > 0 && bounds.height > 0 {
-                setNeedsDisplay()
-            }
-        }
-    }
 }
 
-// MARK: - GPU Shared Layouts (byte-exact match with Onboarding.metal)
+// MARK: - Tilt
 
-private struct OnbVertex {
-    var px: Float
-    var py: Float
-    var pz: Float
-    var nx: Float
-    var ny: Float
-    var nz: Float
-    var r: Float
-    var g: Float
-    var b: Float
-    var a: Float
-
-    init(pos: SIMD3<Float>, normal: SIMD3<Float> = .zero, color: SIMD4<Float>) {
-        px = pos.x
-        py = pos.y
-        pz = pos.z
-        nx = normal.x
-        ny = normal.y
-        nz = normal.z
-        r = color.x
-        g = color.y
-        b = color.z
-        a = color.w
-    }
-}
-
-private struct OnbUniforms {
-    var viewProj: simd_float4x4
-    var model: simd_float4x4
-    var params: SIMD4<Float>
-    var tint: SIMD4<Float>
-}
-
-private struct OnbPoint {
-    var px: Float
-    var py: Float
-    var pz: Float
-    var phase: Float
-    var baseAlpha: Float
-    var sizePt: Float
-
-    init(pos: SIMD3<Float>, phase: Float, baseAlpha: Float, sizePt: Float) {
-        px = pos.x
-        py = pos.y
-        pz = pos.z
-        self.phase = phase
-        self.baseAlpha = baseAlpha
-        self.sizePt = sizePt
-    }
-}
-
-private struct OnbPointUniforms {
-    var viewProj: simd_float4x4
-    var sweep: SIMD4<Float>
-    var scaleAndFade: SIMD4<Float>
-}
-
-private struct OnbMeshBuffer {
-    let buffer: MTLBuffer
-    let vertexCount: Int
-}
-
-// MARK: - Metal Renderer
-
+/// Small changes in how the phone is held. Whatever angle it settles at becomes the new neutral.
 @MainActor
-private final class OnboardingRenderer {
-    private let commandQueue: MTLCommandQueue
-    private let geometryPipeline: MTLRenderPipelineState
-    private let pointPipeline: MTLRenderPipelineState
-    private let gridPipeline: MTLRenderPipelineState
-    private let depthReadWrite: MTLDepthStencilState
-    private let depthReadOnly: MTLDepthStencilState
+private final class OnboardingTilt {
+    private let manager = CMMotionManager()
+    private var rest: SIMD2<Float>?
+    private var smooth = SIMD2<Float>.zero
 
-    private let trajectory: OnbTrajectorySpline
-    private let opaqueLitTris: OnbMeshBuffer?
-    private let translucentFills: OnbMeshBuffer?
-    private let translucentLitTris: OnbMeshBuffer?
-    private let sceneLines: OnbMeshBuffer?
-    private let structuralTubes: OnbMeshBuffer?
-    private let lidarPoints: OnbMeshBuffer?
-    private let frustumOpaqueTris: OnbMeshBuffer?
-    private let frustumFillTris: OnbMeshBuffer?
-    private let frustumAccentTris: OnbMeshBuffer?
-    private let frustumLines: OnbMeshBuffer?
-
-    init?(
-        device: MTLDevice,
-        colorFormat: MTLPixelFormat,
-        depthFormat: MTLPixelFormat,
-        sampleCount: Int
-    ) {
-        assert(MemoryLayout<OnbVertex>.size == 40 && MemoryLayout<OnbVertex>.stride == 40)
-        assert(MemoryLayout<OnbPoint>.size == 24 && MemoryLayout<OnbPoint>.stride == 24)
-        assert(MemoryLayout<OnbUniforms>.size == 160 && MemoryLayout<OnbUniforms>.stride == 160)
-        assert(MemoryLayout<OnbPointUniforms>.size == 96 && MemoryLayout<OnbPointUniforms>.stride == 96)
-
-        guard
-            let queue = device.makeCommandQueue(),
-            let library = device.makeDefaultLibrary(),
-            let geomVert = library.makeFunction(name: "onb_vertex"),
-            let geomFrag = library.makeFunction(name: "onb_fragment"),
-            let pointVert = library.makeFunction(name: "onb_point_vertex"),
-            let pointFrag = library.makeFunction(name: "onb_point_fragment"),
-            let gridVert = library.makeFunction(name: "onb_grid_vertex"),
-            let gridFrag = library.makeFunction(name: "onb_grid_fragment")
-        else {
-            return nil
-        }
-        queue.label = "witness.onboarding.queue"
-
-        guard
-            let geomPSO = Self.makePipeline(
-                device: device,
-                label: "witness.onboarding.geometry",
-                vertex: geomVert,
-                fragment: geomFrag,
-                colorFormat: colorFormat,
-                depthFormat: depthFormat,
-                sampleCount: sampleCount
-            ),
-            let pointPSO = Self.makePipeline(
-                device: device,
-                label: "witness.onboarding.points",
-                vertex: pointVert,
-                fragment: pointFrag,
-                colorFormat: colorFormat,
-                depthFormat: depthFormat,
-                sampleCount: sampleCount
-            ),
-            let gridPSO = Self.makePipeline(
-                device: device,
-                label: "witness.onboarding.grid",
-                vertex: gridVert,
-                fragment: gridFrag,
-                colorFormat: colorFormat,
-                depthFormat: depthFormat,
-                sampleCount: sampleCount
-            )
-        else {
-            return nil
-        }
-
-        let rwDesc = MTLDepthStencilDescriptor()
-        rwDesc.label = "witness.onboarding.depthRW"
-        rwDesc.depthCompareFunction = .lessEqual
-        rwDesc.isDepthWriteEnabled = true
-
-        let roDesc = MTLDepthStencilDescriptor()
-        roDesc.label = "witness.onboarding.depthRO"
-        roDesc.depthCompareFunction = .lessEqual
-        roDesc.isDepthWriteEnabled = false
-
-        guard
-            let depthRW = device.makeDepthStencilState(descriptor: rwDesc),
-            let depthRO = device.makeDepthStencilState(descriptor: roDesc)
-        else {
-            return nil
-        }
-
-        let built = OnbSceneBuilder.build()
-
-        self.commandQueue = queue
-        self.geometryPipeline = geomPSO
-        self.pointPipeline = pointPSO
-        self.gridPipeline = gridPSO
-        self.depthReadWrite = depthRW
-        self.depthReadOnly = depthRO
-        self.trajectory = built.trajectory
-
-        self.opaqueLitTris = Self.makeBuffer(device: device, built.opaqueLitTris, label: "onb.opaqueLitTris")
-        self.translucentFills = Self.makeBuffer(device: device, built.translucentFills, label: "onb.translucentFills")
-        self.translucentLitTris = Self.makeBuffer(device: device, built.translucentLitTris, label: "onb.translucentLitTris")
-        self.sceneLines = Self.makeBuffer(device: device, built.sceneLines, label: "onb.sceneLines")
-        self.structuralTubes = Self.makeBuffer(device: device, built.structuralTubes, label: "onb.structuralTubes")
-        self.lidarPoints = Self.makeBuffer(device: device, built.lidarPoints, label: "onb.lidarPoints")
-        self.frustumOpaqueTris = Self.makeBuffer(device: device, built.frustumOpaqueTris, label: "onb.frustumOpaqueTris")
-        self.frustumFillTris = Self.makeBuffer(device: device, built.frustumFillTris, label: "onb.frustumFillTris")
-        self.frustumAccentTris = Self.makeBuffer(device: device, built.frustumAccentTris, label: "onb.frustumAccentTris")
-        self.frustumLines = Self.makeBuffer(device: device, built.frustumLines, label: "onb.frustumLines")
+    func start() {
+        guard manager.isDeviceMotionAvailable, !manager.isDeviceMotionActive else { return }
+        rest = nil
+        manager.deviceMotionUpdateInterval = 1.0 / 60
+        manager.startDeviceMotionUpdates()
     }
 
-    func render(
-        in view: MTKView,
-        time: Double,
-        stepProgress: Float,
-        reduceMotion: Bool,
-        displayScale: Float
-    ) {
-        guard UIApplication.shared.applicationState != .background else { return }
-        let size = view.drawableSize
-        guard size.width >= 1, size.height >= 1 else { return }
-        guard
-            let passDescriptor = view.currentRenderPassDescriptor,
-            let drawable = view.currentDrawable,
-            let commandBuffer = commandQueue.makeCommandBuffer(),
-            let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor)
-        else {
+    func stop() {
+        if manager.isDeviceMotionActive { manager.stopDeviceMotionUpdates() }
+    }
+
+    func read(dt: Float) -> SIMD2<Float> {
+        guard let g = manager.deviceMotion?.gravity else { return .zero }
+        let now = SIMD2(Float(g.x), Float(g.z))
+        let anchor = rest ?? now
+        rest = simd_mix(anchor, now, SIMD2(repeating: 1 - exp(-dt / 3)))
+        let offset = simd_clamp(now - anchor, SIMD2(repeating: -0.4), SIMD2(repeating: 0.4))
+        smooth = simd_mix(smooth, offset, SIMD2(repeating: 1 - exp(-dt / 0.10)))
+        return smooth
+    }
+}
+
+// MARK: - Director
+
+/// A value that eases to its target and keeps its speed when the target moves.
+struct OnboardingSpring {
+    var value: Float
+    var velocity: Float = 0
+    var target: Float
+
+    init(_ value: Float) {
+        self.value = value
+        target = value
+    }
+
+    mutating func step(_ dt: Float, _ omega: Float) {
+        let x = value - target
+        let k = (velocity + omega * x) * dt
+        let decay = exp(-omega * dt)
+        value = target + (x + k) * decay
+        velocity = (velocity - omega * k) * decay
+        if abs(value - target) < 1e-4, abs(velocity) < 1e-4 { snap(target) }
+    }
+
+    mutating func snap(_ to: Float) {
+        value = to
+        target = to
+        velocity = 0
+    }
+
+    var isResting: Bool { value == target && velocity == 0 }
+}
+
+/// Runs the scene over time: which reading owns which part of the room, where the phone is on its
+/// path, where we look from, and the shutter. Everything retargets from its present value.
+struct OnboardingDirector {
+    typealias Reading = SIMD4<Float>
+    static let picture = Reading(1, 0, 0, 0)
+    static let depth = Reading(0, 1, 0, 0)
+    static let points = Reading(0, 0, 1, 0)
+    static let mesh = Reading(0, 0, 0.14, 1)
+    static let bare = Reading(0, 0, 0, 0)
+    /// Without LiDAR the space is a sparse cloud of tracked points over the drawing.
+    static let sparse = Reading(0, 0, 0.5, 0)
+    /// The same points where tracking finds them: in the picture, turned down so they show.
+    static let tracked = Reading(0.30, 0, 0.70, 0)
+    /// And with just enough of the drawing to stand the camera's path in.
+    static let solved = Reading(0, 0, 0.75, 0)
+
+    struct Front {
+        var origin = SIMD3<Float>.zero
+        var from: Float = 0
+        var to: Float = 0
+        var duration: Float = 1
+        var age: Float = 0
+        var reading = Reading.zero
+
+        var radius: Float {
+            let t = min(age / duration, 1)
+            return from + (to - from) * t * t * (3 - 2 * t)
+        }
+    }
+
+    enum Sweep {
+        case fromPhone, down, across
+    }
+
+    private enum Shutter { case idle, closing, shut, opening, done }
+
+    // Readings
+    private(set) var base = Self.picture
+    private(set) var fronts: [Front] = []
+    private(set) var pointShare: Float = 1
+    /// The first beat's sparse points are seen from close by, so they are kept whole.
+    private(set) var standsPointsClear = false
+
+    // The phone and what it shows
+    private(set) var phoneAt = OnboardingSpring(0.04)
+    private var phoneSpeed: Float = 1.2
+    private(set) var pathFrom: Float = 0
+    private(set) var pathTo: Float = 0
+    private(set) var pathShown = OnboardingSpring(0)
+    /// The views left behind at the keys of the path.
+    private(set) var keyViews = OnboardingSpring(0)
+    private(set) var phoneShown = OnboardingSpring(0)
+    private(set) var filming = OnboardingSpring(0)
+    private(set) var frontView = OnboardingSpring(0)
+    private(set) var frontDepth = OnboardingSpring(0)
+    private(set) var focus = OnboardingSpring(0)
+    private(set) var sound = OnboardingSpring(0)
+
+    // The view
+    private(set) var flight = OnboardingSpring(0)
+    private(set) var exposure = OnboardingSpring(0)
+    private(set) var pose = OnboardingPose()
+    private(set) var clock: Float = 0
+    private var stages: [CGRect] = Array(repeating: .zero, count: 3)
+    private var edges: [Float] = Array(repeating: 0, count: 3)
+    private(set) var textEdge: Float = 0
+    var textIsBeside: Bool { state.textIsBeside }
+
+    // Looking around
+    var tilt = SIMD2<Float>.zero
+    private var look = SIMD2<Float>.zero
+    private var lookVelocity = SIMD2<Float>.zero
+    private var isDragging = false
+
+    // Shutter
+    private var shutter = Shutter.idle
+    private var shutterAge: Float = 0
+    private var heldOpening: Float = 0
+    private(set) var iris = OnboardingIris()
+    /// Set while the shutter is shut, once the camera behind it has a picture.
+    var isCameraLive = false
+
+    private var state = OnboardingSceneState()
+    private var pending: OnboardingSceneState?
+    private var hasStarted = false
+    private var isStill = false
+    private var beatAge: Float = 0
+    private var heroCue = 0
+    /// Decided as the first cue starts, so a round never changes story part way.
+    private var heroHasLiDAR = true
+    private var redraws = 1
+
+    var isShut: Bool { shutter == .shut }
+    /// From the moment the shutter is shut, the scene is over and only the blades are drawn.
+    var hasShut: Bool { shutter == .shut || shutter == .opening || shutter == .done }
+    var isFinished: Bool { shutter == .done }
+    var isSettled: Bool { redraws <= 0 && exposure.isResting && pending == nil && shutter == .idle }
+
+    mutating func needsRedraw() { redraws = max(redraws, 2) }
+
+    // MARK: Requests
+
+    mutating func request(_ next: OnboardingSceneState, still: Bool) {
+        guard next.stage.height > 1 else { return }
+        let i = next.step.rawValue
+        stages[i] = next.stage
+        edges[i] = Float(next.textEdge)
+
+        if !hasStarted || still != isStill {
+            hasStarted = true
+            isStill = still
+            state = next
+            flight.snap(Float(i))
+            exposure.target = waitsForHardware ? 0 : 1
+            if still { composeStill() } else { enter(next.step, first: true) }
+            if !still { applyLayers(from: []) }
+            needsRedraw()
             return
         }
-
-        commandBuffer.label = "witness.onboarding.frame"
-        encoder.label = "witness.onboarding.pass"
-        encoder.setFrontFacing(.counterClockwise)
-
-        let aspect = Float(size.width / size.height)
-        let viewProj = makeCameraViewProjection(time: time, stepProgress: stepProgress, aspect: aspect)
-
-        // Smooth camera-frustum glide along the arc-length parameterized trajectory.
-        // At t = 3.2 (static Reduce Motion hero pose), s = 0.78 sits in a crisp 3/4 view.
-        let glidePhase = (2.0 * Double.pi * time / 18.0) - 0.4272
-        let frustumS = Float(0.50 + 0.44 * sin(glidePhase))
-        let frustumPos = trajectory.sample(at: frustumS)
-        let frustumAim = SIMD3<Float>(0.0, 0.86, 0.03)
-        let frustumModel = OnbMath.aimMatrix(from: frustumPos, toward: frustumAim)
-
-        let identity = matrix_identity_float4x4
-        let white = SIMD4<Float>(1, 1, 1, 1)
-
-        // Pass A: Opaque depth-writing hero geometry (trajectory tube, keyframe beads, frustum frame, tally dot).
-        encoder.setRenderPipelineState(geometryPipeline)
-        encoder.setDepthStencilState(depthReadWrite)
-        encoder.setCullMode(.back)
-
-        var worldLitUniforms = OnbUniforms(
-            viewProj: viewProj,
-            model: identity,
-            params: SIMD4<Float>(0, 3.4, 6.2, 1.0),
-            tint: white
-        )
-        draw(opaqueLitTris, type: .triangle, uniforms: &worldLitUniforms, encoder: encoder)
-
-        var frustumUniforms = OnbUniforms(
-            viewProj: viewProj,
-            model: frustumModel,
-            params: SIMD4<Float>(0, 0, 0, 2.0),
-            tint: white
-        )
-        draw(frustumOpaqueTris, type: .triangle, uniforms: &frustumUniforms, encoder: encoder)
-
-        // Pass B: Depth-tested, non-depth-writing metric grid, CAD wireframe, LiDAR lattice, and translucent planes.
-        encoder.setDepthStencilState(depthReadOnly)
-
-        // Metric floor grid: 0.5 m minor (~0.08 alpha), 1.0 m major (~0.16 alpha), radial fade to #000000.
-        encoder.setRenderPipelineState(gridPipeline)
-        encoder.setCullMode(.none)
-        var gridUniforms = OnbUniforms(
-            viewProj: viewProj,
-            model: identity,
-            params: SIMD4<Float>(0.5, 2.55, 5.60, 2.0),
-            tint: SIMD4<Float>(0.949, 0.949, 0.937, 0.195)
-        )
-        encoder.setVertexBytes(&gridUniforms, length: MemoryLayout<OnbUniforms>.stride, index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
-
-        // Subtle architectural fills, reference chart patches, and projected trajectory floor shadow.
-        encoder.setRenderPipelineState(geometryPipeline)
-        var worldUnlitUniforms = OnbUniforms(
-            viewProj: viewProj,
-            model: identity,
-            params: SIMD4<Float>(0, 3.4, 6.2, 0.0),
-            tint: white
-        )
-        encoder.setCullMode(.none)
-        draw(translucentFills, type: .triangle, uniforms: &worldUnlitUniforms, encoder: encoder)
-
-        // Subtle lit matte/chrome sphere body shading (front faces only).
-        encoder.setCullMode(.back)
-        draw(translucentLitTris, type: .triangle, uniforms: &worldLitUniforms, encoder: encoder)
-
-        // Crisp 3D architectural hairlines, spheres, chart grid, and keyframe drop-ticks.
-        encoder.setCullMode(.none)
-        draw(sceneLines, type: .line, uniforms: &worldUnlitUniforms, encoder: encoder)
-
-        // Primary structural ultra-thin tubes (back-face culled to prevent double-blending).
-        encoder.setCullMode(.back)
-        draw(structuralTubes, type: .triangle, uniforms: &worldUnlitUniforms, encoder: encoder)
-
-        // Deterministic LiDAR point lattice with calm outward scan pulse originating at the witness camera.
-        if let lidarPoints {
-            encoder.setRenderPipelineState(pointPipeline)
-            encoder.setCullMode(.none)
-            let sweepRadius: Float
-            if reduceMotion {
-                sweepRadius = 0
+        guard next != state else { return }
+        if still {
+            // Fade out, change the still, fade in.
+            let changesHero = next.step == .welcome && next.hasLiDAR != state.hasLiDAR
+            if next.step != state.step || next.layers != state.layers || changesHero {
+                pending = next
+                exposure.target = next.step != state.step ? 0 : exposure.value
             } else {
-                let sweepPeriod = 5.4
-                let cycle = (time + 1.4).truncatingRemainder(dividingBy: sweepPeriod) / sweepPeriod
-                sweepRadius = Float(cycle * 8.2)
+                state = next
             }
-            var pointUniforms = OnbPointUniforms(
-                viewProj: viewProj,
-                sweep: SIMD4<Float>(frustumPos.x, frustumPos.y, frustumPos.z, sweepRadius),
-                scaleAndFade: SIMD4<Float>(
-                    min(max(displayScale, 1), 4),
-                    3.2,
-                    5.8,
-                    reduceMotion ? 1.0 : 0.0
-                )
-            )
-            encoder.setVertexBuffer(lidarPoints.buffer, offset: 0, index: 0)
-            encoder.setVertexBytes(&pointUniforms, length: MemoryLayout<OnbPointUniforms>.stride, index: 1)
-            encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: lidarPoints.vertexCount)
+            needsRedraw()
+            return
         }
-
-        // Moving frustum translucent image plane (0.04 alpha), center crosshair ticks, and edge ticks.
-        encoder.setRenderPipelineState(geometryPipeline)
-        encoder.setCullMode(.none)
-        draw(frustumFillTris, type: .triangle, uniforms: &frustumUniforms, encoder: encoder)
-        draw(frustumLines, type: .line, uniforms: &frustumUniforms, encoder: encoder)
-
-        encoder.setCullMode(.back)
-        draw(frustumAccentTris, type: .triangle, uniforms: &frustumUniforms, encoder: encoder)
-
-        encoder.endEncoding()
-        guard UIApplication.shared.applicationState != .background else { return }
-        AppForegroundGate.withForegroundCommit {
-            commandBuffer.present(drawable)
-            commandBuffer.commit()
+        let old = state
+        state = next
+        if old.step != next.step {
+            enter(next.step, first: false)
+            applyLayers(from: [])
+        } else {
+            applyLayers(from: old.layers)
+        }
+        if next.isReleasingShutter, shutter == .idle {
+            shutter = .closing
+            shutterAge = 0
+            heldOpening = iris.opening
         }
     }
 
-    private func makeCameraViewProjection(
-        time: Double,
-        stepProgress: Float,
-        aspect: Float
-    ) -> simd_float4x4 {
-        let s = min(max(stepProgress, 0), 1)
-        let degToRad = Float.pi / 180.0
+    private mutating func enter(_ step: OnboardingStep, first: Bool) {
+        beatAge = 0
+        flight.target = Float(step.rawValue)
+        keyViews.target = 0
+        switch step {
+        case .welcome:
+            heroCue = 0
+            let layers: [WritableKeyPath<Self, OnboardingSpring>] = [
+                \.phoneShown, \.pathShown, \.filming, \.frontView, \.frontDepth, \.focus, \.sound,
+            ]
+            for layer in layers { self[keyPath: layer].target = 0 }
+            if first { base = Self.picture } else { sweep(.fromPhone, to: Self.picture, 1.4) }
+        case .records:
+            if first {
+                base = Self.bare
+                phoneAt.snap(0.36)
+            } else {
+                sweep(.fromPhone, to: Self.bare, 1.15)
+            }
+            phoneShown.target = 1
+            pathShown.target = 0
+            filming.target = 0
+            phoneSpeed = 1.6
+            phoneAt.target = 0.36
+        case .permissions:
+            if first {
+                base = Self.picture
+                phoneAt.snap(Self.filmingSpot)
+            } else {
+                sweep(.fromPhone, to: Self.picture, 0.95)
+            }
+            phoneSpeed = 5
+            phoneAt.target = Self.filmingSpot
+            filming.target = 0
+            frontView.target = 0
+            frontDepth.target = 0
+            focus.target = 0
+            sound.target = 1
+        }
+    }
 
-        let baseAz = OnbMath.lerp(39.0, 45.5, s) * degToRad
-        let baseEl = OnbMath.lerp(23.5, 30.0, s) * degToRad
-        let distance = OnbMath.lerp(7.55, 6.75, s)
-        let target = OnbMath.lerp(
-            SIMD3<Float>(0.0, 0.90, 0.0),
-            SIMD3<Float>(0.02, 0.88, 0.02),
-            s
+    private mutating func applyLayers(from old: OnboardingLayers) {
+        guard state.step == .records else { return }
+        let new = state.layers.subtracting(old)
+        if new.contains(.cameras) {
+            filming.target = 1
+            frontView.target = 1
+        }
+        if new.contains(.depth) { sweep(.fromPhone, to: Self.depth, 1.6) }
+        if new.contains(.frontDepth) { frontDepth.target = 1 }
+        if new.contains(.motion) {
+            pathFrom = phoneAt.value
+            pathTo = phoneAt.value
+            pathShown.snap(1)
+            phoneSpeed = 1.5
+            phoneAt.target = Self.recordingRest
+            if state.hasLiDAR != true {
+                pointShare = 0.16
+                standsPointsClear = false
+                sweep(.fromPhone, to: Self.sparse, 1.8)
+            }
+        }
+        if new.contains(.sound) { sound.target = 1 }
+        if new.contains(.lens) { focus.target = 1 }
+    }
+
+    /// Starts a front. Later fronts paint over earlier ones, so the oldest can go once four are running.
+    private mutating func sweep(_ kind: Sweep, to reading: Reading, _ duration: Float) {
+        if fronts.count == 4 {
+            base = fronts[0].reading
+            fronts.removeFirst()
+        }
+        var front = Front()
+        front.duration = duration
+        front.reading = reading
+        switch kind {
+        case .fromPhone:
+            front.origin = phonePosition
+            front.from = 0.001
+            front.to = 6.4
+        case .down:
+            front.origin = SIMD3(0, 43.9, 0)
+            front.from = 40
+            front.to = 44
+        case .across:
+            // A plane that crosses the frame from the window side.
+            front.origin = SIMD3(-40 * 0.79, 1, 40 * 0.61)
+            front.from = 37.2
+            front.to = 43.2
+        }
+        fronts.append(front)
+    }
+
+    // MARK: Time
+
+    private static let filmingSpot: Float = 0.555
+    /// Where the phone stops once its path is drawn. We see it from the side there, so its two views
+    /// and its sound stand clear of each other, even on a small screen.
+    private static let recordingRest: Float = 0.89
+    private static let heroCues: [(at: Float, sweep: Sweep, reading: Reading, duration: Float)] = [
+        (1.0, .fromPhone, depth, 1.9),
+        (2.7, .down, points, 1.7),
+        (4.3, .across, mesh, 1.8),
+        (13.6, .fromPhone, picture, 1.9),
+    ]
+    /// Without LiDAR, at the same times: tracking finds points in the picture, the picture falls away
+    /// and they stay where they are in the room, then the phone films its way through them.
+    private static let trackedCues: [(at: Float, sweep: Sweep, reading: Reading, duration: Float)] = [
+        (1.0, .fromPhone, tracked, 1.9),
+        (2.7, .down, points, 1.7),
+        (4.3, .across, solved, 1.8),
+        (13.6, .fromPhone, picture, 1.9),
+    ]
+    private static let heroLoop: Float = 15.4
+
+    private(set) var phonePosition = SIMD3<Float>(-1.20, 1.98, -0.95)
+
+    mutating func step(dt: Float, size: CGSize, path: OnboardingCameraPath) {
+        clock += dt
+        beatAge += dt
+        if isStill {
+            stepStill(dt)
+        } else {
+            if state.step == .welcome { stepHero(dt) }
+            if state.step == .records, state.layers.contains(.motion), beatAge > 6 {
+                phoneSpeed = 0.8
+                phoneAt.target = Self.recordingRest + 0.05 * sin((beatAge - 6) * 0.42)
+            }
+            for i in fronts.indices { fronts[i].age += dt }
+            while let last = fronts.lastIndex(where: { $0.age >= $0.duration }) {
+                base = fronts[last].reading
+                fronts.removeSubrange(0...last)
+            }
+            phoneAt.step(dt, phoneSpeed)
+            phoneShown.step(dt, 7)
+            pathShown.step(dt, 7)
+            keyViews.step(dt, 7)
+            filming.step(dt, 5)
+            frontView.step(dt, 5)
+            frontDepth.step(dt, 4)
+            focus.step(dt, 4)
+            sound.step(dt, 4)
+            flight.step(dt, 4.6)
+            exposure.step(dt, 5)
+            pathTo = max(pathTo, phoneAt.value)
+            pathFrom = min(pathFrom, phoneAt.value)
+            if state.step == .records { pathFrom = max(0, pathFrom - dt * 0.5) }
+            stepLook(dt)
+        }
+        phonePosition = path.position(phoneAt.value)
+        updatePose(size: size, path: path)
+        updateIris(dt, size: size)
+        redraws -= 1
+    }
+
+    private mutating func stepHero(_ dt: Float) {
+        if heroCue == 0 {
+            // The picture is true of every iPhone, so it stays up until we know which one this is.
+            if state.hasLiDAR == nil { beatAge = min(beatAge, Self.heroCues[0].at - 0.01) }
+            heroHasLiDAR = state.hasLiDAR ?? false
+            standsPointsClear = !heroHasLiDAR
+        }
+        let cues = heroHasLiDAR ? Self.heroCues : Self.trackedCues
+        let before = beatAge - dt
+        if before < 4.6, beatAge >= 4.6 {
+            // The phone draws the path as it travels.
+            phoneAt.snap(0.03)
+            pathFrom = 0.03
+            pathTo = 0.03
+            pathShown.snap(1)
+            phoneShown.target = 1
+            phoneSpeed = 1.0
+            phoneAt.target = 0.80
+            keyViews.target = heroHasLiDAR ? 0 : 1
+        }
+        if beatAge > 9.5, beatAge < 14 {
+            // Then eases back, clear of the balls.
+            phoneSpeed = 0.7
+            phoneAt.target = 0.71
+        }
+        if before < 5.2, beatAge >= 5.2 { filming.target = 1 }
+        if before < 14.0, beatAge >= 14.0 {
+            phoneShown.target = 0
+            pathShown.target = 0
+            keyViews.target = 0
+            filming.target = 0
+        }
+        if !heroHasLiDAR {
+            // Tracking finds more of the room as the phone moves through it.
+            let found = 0.09 + 0.06 * smoothstep(4.8, 9.5, beatAge)
+            pointShare += (found - pointShare) * min(dt * 6, 1)
+        }
+        if heroCue < cues.count, beatAge >= cues[heroCue].at {
+            let cue = cues[heroCue]
+            if heroHasLiDAR { pointShare = 1 }
+            sweep(cue.sweep, to: cue.reading, cue.duration)
+            heroCue += 1
+        }
+        if beatAge >= Self.heroLoop {
+            beatAge -= Self.heroLoop - 0.4
+            heroCue = 0
+        }
+    }
+
+    // MARK: Reduce Motion
+
+    private mutating func stepStill(_ dt: Float) {
+        exposure.step(dt, 14)
+        if let next = pending, abs(exposure.value - exposure.target) < 0.02 {
+            state = next
+            pending = nil
+            flight.snap(Float(next.step.rawValue))
+            composeStill()
+            exposure.target = waitsForHardware ? 0 : 1
+            needsRedraw()
+        }
+    }
+
+    /// The first still differs between iPhones, so it fades in once we know which one this is.
+    private var waitsForHardware: Bool { isStill && state.step == .welcome && state.hasLiDAR == nil }
+
+    /// One composed frame per beat: the readings side by side, the whole recording, the lens.
+    private mutating func composeStill() {
+        fronts.removeAll(keepingCapacity: true)
+        standsPointsClear = false
+        pathFrom = 0
+        clock = 2.2
+        filming.snap(0)
+        frontView.snap(0)
+        frontDepth.snap(0)
+        focus.snap(0)
+        sound.snap(0)
+        pathShown.snap(0)
+        keyViews.snap(0)
+        phoneShown.snap(0)
+        switch state.step {
+        case .welcome:
+            var cuts = [(Self.points, Float(41.35)), (Self.depth, 40.45), (Self.picture, 39.35)]
+            base = Self.mesh
+            if state.hasLiDAR != true {
+                cuts = [(Self.tracked, 40.85), (Self.picture, 39.7)]
+                base = Self.solved
+                pointShare = 0.15
+                standsPointsClear = true
+                keyViews.snap(1)
+            }
+            for (reading, cut) in cuts {
+                var front = Front()
+                front.origin = SIMD3(-40 * 0.79, 1, 40 * 0.61)
+                front.from = cut
+                front.to = cut
+                front.reading = reading
+                fronts.append(front)
+            }
+            phoneAt.snap(0.86)
+            pathTo = 0.97
+            pathShown.snap(1)
+            phoneShown.snap(1)
+        case .records:
+            base = state.hasLiDAR == true && state.layers.contains(.depth) ? Self.depth : Self.bare
+            phoneAt.snap(Self.recordingRest)
+            phoneShown.snap(1)
+            pathTo = Self.recordingRest
+            if state.layers.contains(.cameras) { filming.snap(1); frontView.snap(1) }
+            if state.layers.contains(.frontDepth) { frontDepth.snap(1) }
+            if state.layers.contains(.motion) {
+                pathShown.snap(1)
+                if state.hasLiDAR != true { pointShare = 0.16; base = Self.sparse }
+            }
+            if state.layers.contains(.sound) { sound.snap(1) }
+            if state.layers.contains(.lens) { focus.snap(1) }
+        case .permissions:
+            base = Self.picture
+            phoneAt.snap(Self.filmingSpot)
+            sound.snap(1)
+        }
+    }
+
+    // MARK: Looking around
+
+    private static let lookLimit = SIMD2<Float>(0.50, 0.22)
+
+    mutating func beginDrag() {
+        isDragging = true
+        lookVelocity = .zero
+        dragStart = look
+    }
+
+    private var dragStart = SIMD2<Float>.zero
+
+    mutating func drag(by points: SIMD2<Float>) {
+        let wanted = dragStart + points * SIMD2(-0.0046, 0.0034)
+        // Past the limit the view follows less and less.
+        let over = wanted / Self.lookLimit
+        look = Self.lookLimit * SIMD2(tanh(over.x), tanh(over.y))
+    }
+
+    mutating func endDrag(velocity: SIMD2<Float>) {
+        isDragging = false
+        lookVelocity = simd_clamp(velocity * SIMD2(-0.0030, 0.0022), SIMD2(repeating: -2.4), SIMD2(repeating: 2.4))
+    }
+
+    private mutating func stepLook(_ dt: Float) {
+        guard !isDragging else { return }
+        #if DEBUG || targetEnvironment(simulator)
+        if let held = state.debugLook { return look = held }
+        #endif
+        // Carries the flick on, then comes back without bouncing.
+        let omega: Float = 2.6
+        let k = (lookVelocity + omega * look) * dt
+        let decay = exp(-omega * dt)
+        look = (look + k) * decay
+        lookVelocity = (lookVelocity - omega * k) * decay
+    }
+
+    // MARK: Where we look from
+
+    private mutating func updatePose(size: CGSize, path: OnboardingCameraPath) {
+        let at = min(max(flight.value, 0), 2)
+        let i = min(Int(at), 1)
+        let t = at - Float(i)
+        let a = restPose(i, size: size, path: path), b = restPose(i + 1, size: size, path: path)
+        var next = OnboardingPose.blend(a, b, t)
+
+        // A slow drift keeps the drawing alive; it and the hand matter less once we are behind the lens.
+        let give: Float = isStill ? 0 : 1 - 0.62 * smoothstep(1, 2, at)
+        let settle = 0.10 * exp(-clock * 0.9)
+        let yaw = give * (look.x + tilt.x * 0.34 + 0.055 * sin(clock * 0.31) + settle)
+        let pitch = give * (look.y + tilt.y * 0.22 + 0.016 * sin(clock * 0.23 + 1))
+        next.orbit(yaw: yaw, pitch: pitch)
+        pose = next
+
+        let ea = edges[i] > 0 ? edges[i] : edges[i + 1]
+        let eb = edges[i + 1] > 0 ? edges[i + 1] : ea
+        let edge = ea + (eb - ea) * t
+        textEdge = textEdge == 0 || isStill ? edge : textEdge + (edge - textEdge) * 0.25
+    }
+
+    private func restPose(_ i: Int, size: CGSize, path: OnboardingCameraPath) -> OnboardingPose {
+        let known = stages[i].height > 1 ? stages[i] : (stages.first { $0.height > 1 } ?? CGRect(origin: .zero, size: size))
+        let centre = SIMD2(Float(known.midX), Float(known.midY))
+        let w = Float(known.width), h = Float(known.height)
+        switch i {
+        case 0:
+            return OnboardingPose(
+                target: SIMD3(-0.10, 1.34, -0.25), azimuth: 0.64, elevation: 0.10, distance: 4.05,
+                focal: max(h / 2 / 0.60, w / 2 / 0.60), centre: centre
+            )
+        case 1:
+            return OnboardingPose(
+                target: SIMD3(0.14, 0.98, 0.0), azimuth: 0.70, elevation: 0.40, distance: 6.6,
+                focal: min(h / 2 / 0.235, w / 2 / 0.30), centre: centre
+            )
+        default:
+            let eye = path.position(Self.filmingSpot)
+            let radius = irisRadius(known)
+            return OnboardingPose(eye: eye, target: OnboardingCameraPath.subject, focal: radius / 0.33, centre: centre)
+        }
+    }
+
+    // MARK: The shutter
+
+    private func irisRadius(_ stage: CGRect) -> Float {
+        Float(min(stage.width * 0.36, (stage.height - 56) * 0.5))
+    }
+
+    private mutating func updateIris(_ dt: Float, size: CGSize) {
+        let stage = stages[2].height > 1 ? stages[2] : stages[max(state.step.rawValue, 0)]
+        let ring = irisRadius(stage)
+        let screen = Float(hypot(size.width, size.height))
+        let home = SIMD2(Float(stage.midX), Float(stage.midY))
+        let held = ring * (0.70 + 0.016 * sin(clock * 1.3))
+
+        // The blades come in as we reach the lens.
+        let arrive = smoothstep(1.18, 1.98, flight.value)
+        var next = OnboardingIris()
+        next.centre = home
+        next.ring = ring * (1 + 1.5 * (1 - arrive))
+        next.opening = arrive <= 0 ? screen : held + (screen * 0.75 - held) * pow(1 - arrive, 2.2)
+        next.turn = (next.opening / ring) * 0.55
+        next.rings = arrive * arrive
+        next.sound = sound.value * arrive * (isStill ? 0.75 : 1)
+        next.edge = 0.95 * arrive
+
+        if state.step == .permissions, beatAge < 1.2, flight.velocity == 0, flight.value == 2, !isStill, shutter == .idle {
+            // Shown on its own: the lens opens from closed.
+            let open = 1 - pow(1 - min(max((beatAge - 0.15) / 0.9, 0), 1), 4)
+            next.opening = held * open
+            next.turn = (next.opening / ring) * 0.55
+        }
+
+        switch shutter {
+        case .idle:
+            break
+        case .closing:
+            shutterAge += dt
+            let t = min(shutterAge / 0.34, 1)
+            let shut = t * t * (3 - 2 * t)
+            next.opening = heldOpening * (1 - shut)
+            next.turn = (next.opening / ring) * 0.55 - 0.25 * shut
+            next.centre = simd_mix(home, SIMD2(Float(size.width) / 2, Float(size.height) * 0.45), SIMD2(repeating: shut))
+            next.ring = ring * (1 + 0.12 * shut)
+            next.sound *= 1 - shut
+            if shutterAge > 0.42 {
+                shutter = .shut
+                shutterAge = 0
+            }
+        case .shut, .opening, .done:
+            shutterAge += dt
+            // Waits for the camera, but not for long: the viewfinder can say what is wrong itself.
+            if shutter == .shut, (isCameraLive && shutterAge > 0.12) || shutterAge > 1.5 {
+                shutter = .opening
+                shutterAge = 0
+            }
+            let t = shutter == .shut ? 0 : min(shutterAge / 0.62, 1)
+            let open = t * t * (3 - 2 * t) * 0.35 + (1 - pow(1 - t, 3)) * 0.65
+            next.centre = SIMD2(Float(size.width) / 2, Float(size.height) * 0.45)
+            next.opening = screen * 0.62 * open
+            next.turn = -0.25 + 0.9 * open
+            next.ring = max(ring * 1.12, next.opening * 1.2)
+            next.rings = max(0, 1 - t * 4)
+            next.sound = 0
+            next.edge = 0.95 * (1 - t)
+            if t >= 1 { shutter = .done }
+        }
+        next.isVisible = next.opening < screen * 0.74
+        iris = next
+    }
+}
+
+struct OnboardingIris {
+    var centre = SIMD2<Float>.zero
+    var opening: Float = 0
+    var ring: Float = 1
+    var turn: Float = 0
+    var rings: Float = 0
+    var sound: Float = 0
+    var edge: Float = 0
+    var isVisible = false
+}
+
+private func smoothstep(_ a: Float, _ b: Float, _ x: Float) -> Float {
+    let t = min(max((x - a) / (b - a), 0), 1)
+    return t * t * (3 - 2 * t)
+}
+
+// MARK: - Pose
+
+/// Where the scene is seen from, and where on screen its subject lands.
+struct OnboardingPose {
+    var eye = SIMD3<Float>(0, 1, 5)
+    var target = SIMD3<Float>(0, 1, 0)
+    /// Points on screen per unit of tangent.
+    var focal: Float = 400
+    /// Points.
+    var centre = SIMD2<Float>.zero
+
+    init() {}
+
+    init(eye: SIMD3<Float>, target: SIMD3<Float>, focal: Float, centre: SIMD2<Float>) {
+        self.eye = eye
+        self.target = target
+        self.focal = focal
+        self.centre = centre
+    }
+
+    init(target: SIMD3<Float>, azimuth: Float, elevation: Float, distance: Float, focal: Float, centre: SIMD2<Float>) {
+        let flat = cos(elevation)
+        eye = target + distance * SIMD3(flat * sin(azimuth), sin(elevation), flat * cos(azimuth))
+        self.target = target
+        self.focal = focal
+        self.centre = centre
+    }
+
+    static func blend(_ a: OnboardingPose, _ b: OnboardingPose, _ t: Float) -> OnboardingPose {
+        if t <= 0 { return a }
+        if t >= 1 { return b }
+        let k = SIMD3<Float>(repeating: t)
+        return OnboardingPose(
+            eye: simd_mix(a.eye, b.eye, k),
+            target: simd_mix(a.target, b.target, k),
+            focal: exp(log(a.focal) + (log(b.focal) - log(a.focal)) * t),
+            centre: simd_mix(a.centre, b.centre, SIMD2(repeating: t))
         )
+    }
 
-        // Centered cleanly at t = 3.2 so the Reduce Motion pose is the exact balanced hero angle.
-        let dtHero = time - 3.2
-        let az = baseAz + Float(0.175 * sin(2.0 * Double.pi * dtHero / 30.0))
-        let el = baseEl + Float(0.018 * sin(2.0 * Double.pi * dtHero / 22.0))
+    mutating func orbit(yaw: Float, pitch: Float) {
+        let arm = eye - target
+        let distance = simd_length(arm)
+        let azimuth = atan2(arm.x, arm.z) + yaw
+        let elevation = min(max(asin(arm.y / distance) + pitch, 0.02), 1.2)
+        let flat = cos(elevation)
+        eye = target + distance * SIMD3(flat * sin(azimuth), sin(elevation), flat * cos(azimuth))
+    }
 
-        let cosEl = cos(el)
-        let eye = target + SIMD3<Float>(
-            distance * cosEl * sin(az),
-            distance * sin(el),
-            distance * cosEl * cos(az)
+    func viewProjection(size: CGSize) -> simd_float4x4 {
+        let w = Float(size.width), h = Float(size.height)
+        let near: Float = 0.06, far: Float = 40
+        let x = 2 * focal / w, y = 2 * focal / h
+        let cx = centre.x / w * 2 - 1, cy = 1 - centre.y / h * 2
+        let projection = simd_float4x4(
+            SIMD4(x, 0, 0, 0),
+            SIMD4(0, y, 0, 0),
+            SIMD4(-cx, -cy, far / (near - far), -1),
+            SIMD4(0, 0, near * far / (near - far), 0)
         )
+        return projection * Self.placement(at: eye, facing: target).inverse
+    }
 
-        let safeAspect = max(aspect, 0.25)
-        let baseTanHalfY: Float = 0.355
-        let baseTanHalfX: Float = 0.415
-        let tanHalfY = min(max(baseTanHalfY, baseTanHalfX / safeAspect), 1.35)
+    /// Right, up and back axes for something at `position` looking at `point`.
+    static func placement(at position: SIMD3<Float>, facing point: SIMD3<Float>) -> simd_float4x4 {
+        let back = simd_normalize(position - point)
+        let right = simd_normalize(simd_cross(SIMD3(0, 1, 0), back))
+        let up = simd_cross(back, right)
+        return simd_float4x4(SIMD4(right, 0), SIMD4(up, 0), SIMD4(back, 0), SIMD4(position, 1))
+    }
+}
 
-        let view = OnbMath.lookAt(eye: eye, target: target, up: SIMD3<Float>(0, 1, 0))
-        let proj = OnbMath.perspective(tanHalfY: tanHalfY, aspect: safeAspect, nearZ: 0.15, farZ: 40.0)
-        return proj * view
+// MARK: - Renderer
+
+private struct FrameUniforms {
+    var viewProj = matrix_identity_float4x4
+    var phoneProj = matrix_identity_float4x4
+    var eye = SIMD4<Float>.zero
+    var phone = SIMD4<Float>.zero
+    var viewport = SIMD4<Float>.zero
+    var veil = SIMD4<Float>.zero
+    var base = SIMD4<Float>.zero
+    var frontPlace = (SIMD4<Float>.zero, SIMD4<Float>.zero, SIMD4<Float>.zero, SIMD4<Float>.zero)
+    var frontReading = (SIMD4<Float>.zero, SIMD4<Float>.zero, SIMD4<Float>.zero, SIMD4<Float>.zero)
+    var points = SIMD4<Float>.zero
+    var marks = SIMD4<Float>.zero
+}
+
+private struct LineUniforms {
+    var model = matrix_identity_float4x4
+    var tint = SIMD4<Float>.zero
+    var trim = SIMD4<Float>.zero
+    var lens = SIMD4<Float>.zero
+    var groupsA = SIMD4<Float>.zero
+    var groupsB = SIMD4<Float>.zero
+}
+
+private struct IrisUniforms {
+    var place = SIMD4<Float>.zero
+    var look = SIMD4<Float>.zero
+}
+
+/// Seven draws at most: surfaces, points, set edges, path, phone body, phone lines, shutter.
+/// Without LiDAR the first beat adds a small one for each view left along the path.
+private final class OnboardingRenderer: @unchecked Sendable {
+    let room = OnboardingRoom()
+
+    private let queue: MTLCommandQueue
+    private let surfacePipeline: MTLRenderPipelineState
+    private let bodyPipeline: MTLRenderPipelineState
+    private let edgePipeline: MTLRenderPipelineState
+    private let linePipeline: MTLRenderPipelineState
+    private let pointPipeline: MTLRenderPipelineState
+    private let irisPipeline: MTLRenderPipelineState
+    private let depthWrite: MTLDepthStencilState
+    private let depthRead: MTLDepthStencilState
+    private let depthOff: MTLDepthStencilState
+    private let surfaces: MTLBuffer
+    private let points: MTLBuffer
+    private let edges: MTLBuffer
+    private let path: MTLBuffer
+    private let phone: MTLBuffer
+    /// Where the path has its keys, and which of the phone's lines are its view.
+    private let keys: [OnboardingLine]
+    private let viewLines: Range<Int>
+
+    init?(device: MTLDevice, colorFormat: MTLPixelFormat, depthFormat: MTLPixelFormat, sampleCount: Int) {
+        guard let queue = device.makeCommandQueue(), let library = device.makeDefaultLibrary() else { return nil }
+
+        func pipeline(_ vertex: String, _ fragment: String, blended: Bool = true) -> MTLRenderPipelineState? {
+            let d = MTLRenderPipelineDescriptor()
+            d.label = fragment
+            d.vertexFunction = library.makeFunction(name: vertex)
+            d.fragmentFunction = library.makeFunction(name: fragment)
+            guard d.vertexFunction != nil, d.fragmentFunction != nil else { return nil }
+            d.rasterSampleCount = sampleCount
+            d.depthAttachmentPixelFormat = depthFormat
+            let color = d.colorAttachments[0]!
+            color.pixelFormat = colorFormat
+            if blended {
+                color.isBlendingEnabled = true
+                color.sourceRGBBlendFactor = .one
+                color.sourceAlphaBlendFactor = .one
+                color.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            }
+            return try? device.makeRenderPipelineState(descriptor: d)
+        }
+        func depth(_ compare: MTLCompareFunction, writes: Bool) -> MTLDepthStencilState? {
+            let d = MTLDepthStencilDescriptor()
+            d.depthCompareFunction = compare
+            d.isDepthWriteEnabled = writes
+            return device.makeDepthStencilState(descriptor: d)
+        }
+        func buffer<T>(_ items: [T]) -> MTLBuffer? {
+            items.withUnsafeBytes { raw in
+                raw.baseAddress.flatMap { device.makeBuffer(bytes: $0, length: raw.count, options: .storageModeShared) }
+            }
+        }
+
+        guard
+            let surfacePipeline = pipeline("onb_surface_vertex", "onb_surface_fragment", blended: false),
+            let bodyPipeline = pipeline("onb_body_vertex", "onb_body_fragment", blended: false),
+            let edgePipeline = pipeline("onb_line_vertex", "onb_edge_fragment"),
+            let linePipeline = pipeline("onb_line_vertex", "onb_line_fragment"),
+            let pointPipeline = pipeline("onb_point_vertex", "onb_point_fragment"),
+            let irisPipeline = pipeline("onb_iris_vertex", "onb_iris_fragment"),
+            let depthWrite = depth(.less, writes: true),
+            let depthRead = depth(.lessEqual, writes: false),
+            let depthOff = depth(.always, writes: false),
+            let surfaces = buffer(room.surfaces),
+            let points = buffer(room.points),
+            let edges = buffer(room.edges),
+            let path = buffer(room.path),
+            let phone = buffer(room.phone)
+        else { return nil }
+
+        self.queue = queue
+        self.surfacePipeline = surfacePipeline
+        self.bodyPipeline = bodyPipeline
+        self.edgePipeline = edgePipeline
+        self.linePipeline = linePipeline
+        self.pointPipeline = pointPipeline
+        self.irisPipeline = irisPipeline
+        self.depthWrite = depthWrite
+        self.depthRead = depthRead
+        self.depthOff = depthOff
+        self.surfaces = surfaces
+        self.points = points
+        self.edges = edges
+        self.path = path
+        self.phone = phone
+        keys = room.path.filter { $0.start == $0.end && $0.width > 1 }
+        let first = room.phone.firstIndex { $0.group == 1 } ?? 0
+        viewLines = first..<(room.phone[first...].firstIndex { $0.group != 1 } ?? first)
+    }
+
+    private static let lens = SIMD2<Float>(0.27, 0.46)
+    private static let bodyScale: Float = 1.85
+
+    @MainActor
+    func render(_ scene: OnboardingDirector, in view: MTKView) {
+        guard
+            UIApplication.shared.applicationState != .background,
+            let pass = view.currentRenderPassDescriptor,
+            let drawable = view.currentDrawable,
+            let commands = queue.makeCommandBuffer(),
+            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)
+        else { return }
+
+        let size = view.bounds.size
+        let scale = Float(view.drawableSize.width / size.width)
+        var frame = frameUniforms(scene, in: view, scale: scale)
+        encoder.setVertexBytes(&frame, length: MemoryLayout<FrameUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&frame, length: MemoryLayout<FrameUniforms>.stride, index: 1)
+
+        if !scene.hasShut {
+            // Behind the lens only the opening shows the set, so only the opening is shaded.
+            if scene.iris.isVisible, let hole = openingRect(scene.iris, scale: scale, drawable: view.drawableSize) {
+                encoder.setScissorRect(hole)
+            }
+            drawSet(scene, frame: &frame, encoder: encoder)
+            encoder.setScissorRect(MTLScissorRect(
+                x: 0, y: 0, width: Int(view.drawableSize.width), height: Int(view.drawableSize.height)
+            ))
+        }
+        if scene.iris.isVisible || scene.hasShut {
+            let iris = scene.iris
+            var uniforms = IrisUniforms(
+                place: SIMD4(iris.centre.x * scale, iris.centre.y * scale, iris.opening * scale, iris.ring * scale),
+                look: SIMD4(iris.turn, iris.rings, iris.sound, iris.edge)
+            )
+            encoder.setRenderPipelineState(irisPipeline)
+            encoder.setDepthStencilState(depthOff)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<IrisUniforms>.stride, index: 2)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+        encoder.endEncoding()
+        AppForegroundGate.withForegroundCommit {
+            commands.present(drawable)
+            commands.commit()
+        }
+    }
+
+    private func openingRect(_ iris: OnboardingIris, scale: Float, drawable: CGSize) -> MTLScissorRect? {
+        let w = Float(drawable.width), h = Float(drawable.height)
+        // The corners of the nine-sided opening reach a little past its edges.
+        let reach = iris.opening * 1.09 * scale + 4
+        let x0 = min(max(iris.centre.x * scale - reach, 0), w - 1), x1 = min(iris.centre.x * scale + reach, w)
+        let y0 = min(max(iris.centre.y * scale - reach, 0), h - 1), y1 = min(iris.centre.y * scale + reach, h)
+        guard x1 - x0 >= 1, y1 - y0 >= 1 else { return nil }
+        return MTLScissorRect(x: Int(x0), y: Int(y0), width: Int(x1 - x0), height: Int(y1 - y0))
+    }
+
+    @MainActor
+    private func frameUniforms(
+        _ scene: OnboardingDirector, in view: MTKView, scale: Float
+    ) -> FrameUniforms {
+        let size = view.bounds.size, drawable = view.drawableSize
+        var f = FrameUniforms()
+        f.viewProj = scene.pose.viewProjection(size: size)
+        let placement = OnboardingPose.placement(at: scene.phonePosition, facing: OnboardingCameraPath.subject)
+        let lens = simd_float4x4(
+            SIMD4(1 / Self.lens.x, 0, 0, 0), SIMD4(0, 1 / Self.lens.y, 0, 0), SIMD4(0, 0, -1, -1), SIMD4(0, 0, 0, 0)
+        )
+        f.phoneProj = lens * placement.inverse
+        f.eye = SIMD4(scene.pose.eye, scene.exposure.value)
+        f.phone = SIMD4(scene.phonePosition, scene.filming.value)
+        f.viewport = SIMD4(Float(drawable.width), Float(drawable.height), scale, scene.clock)
+        let edge = scene.textEdge * scale
+        f.veil = scene.textIsBeside
+            ? SIMD4(1, 0, edge - 90 * scale, edge)
+            : SIMD4(0, 1, edge - 90 * scale, edge)
+        f.base = scene.base
+        f.points = scene.pointShare < 0.9
+            ? SIMD4(scene.pointShare, 2.2, 2.2, Float(view.safeAreaInsets.top) * scale)
+            : SIMD4(scene.pointShare, 1.7, 1.4, Float(view.safeAreaInsets.top) * scale)
+        if scene.standsPointsClear { f.marks.x = 1 / (scene.pose.focal * scale) }
+        for (i, front) in scene.fronts.enumerated() {
+            let place = SIMD4(front.origin, front.radius)
+            switch i {
+            case 0: f.frontPlace.0 = place; f.frontReading.0 = front.reading
+            case 1: f.frontPlace.1 = place; f.frontReading.1 = front.reading
+            case 2: f.frontPlace.2 = place; f.frontReading.2 = front.reading
+            default: f.frontPlace.3 = place; f.frontReading.3 = front.reading
+            }
+        }
+        return f
+    }
+
+    @MainActor
+    private func drawSet(_ scene: OnboardingDirector, frame: inout FrameUniforms, encoder: MTLRenderCommandEncoder) {
+        encoder.setRenderPipelineState(surfacePipeline)
+        encoder.setDepthStencilState(depthWrite)
+        encoder.setVertexBuffer(surfaces, offset: 0, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: room.surfaces.count)
+
+        // The phone gives way as we come up to its lens.
+        let away = simd_distance(scene.pose.eye, scene.phonePosition)
+        let near = min(max((away - 0.5) / 1.1, 0), 1)
+        let phoneShown = scene.phoneShown.value * near
+        let pathShown = scene.pathShown.value * near
+
+        var lines = LineUniforms()
+        lines.model = OnboardingPose.placement(at: scene.phonePosition, facing: OnboardingCameraPath.subject)
+        lines.trim = SIMD4(0, 0, 2, Self.bodyScale)
+
+        if phoneShown > 0.5 {
+            var box = (SIMD4(OnboardingRoom.bodyCentre, 0), SIMD4(OnboardingRoom.bodyHalf, 0))
+            encoder.setRenderPipelineState(bodyPipeline)
+            encoder.setVertexBytes(&lines, length: MemoryLayout<LineUniforms>.stride, index: 2)
+            encoder.setVertexBytes(&box, length: MemoryLayout<SIMD4<Float>>.stride * 2, index: 3)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36)
+        }
+
+        encoder.setDepthStencilState(depthRead)
+        let readsPoints = frame.base.z > 0 || scene.fronts.contains { $0.reading.z > 0 }
+        if readsPoints {
+            encoder.setRenderPipelineState(pointPipeline)
+            encoder.setVertexBuffer(points, offset: 0, index: 0)
+            encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: room.points.count)
+        }
+
+        var set = LineUniforms()
+        set.tint = SIMD4(0.949, 0.949, 0.937, 1)
+        encoder.setRenderPipelineState(edgePipeline)
+        draw(edges, count: room.edges.count, &set, encoder)
+
+        encoder.setRenderPipelineState(linePipeline)
+        if pathShown > 0.01 {
+            var red = LineUniforms()
+            red.tint = SIMD4(1, 0.271, 0.227, pathShown)
+            red.trim = SIMD4(scene.pathFrom, scene.pathTo, 1, 1)
+            draw(path, count: room.path.count, &red, encoder)
+        }
+        if scene.keyViews.value > 0.01 { drawKeyViews(scene, encoder) }
+        if phoneShown > 0.01 {
+            lines.tint = SIMD4(0.949, 0.949, 0.937, phoneShown)
+            let reach = simd_distance(scene.phonePosition, OnboardingCameraPath.subject)
+            lines.lens = SIMD4(Self.lens.x, Self.lens.y, 0.46, reach - 0.14)
+            lines.groupsA = SIMD4(1, scene.filming.value, scene.frontView.value, scene.frontDepth.value)
+            lines.groupsB = SIMD4(scene.focus.value, scene.sound.value, scene.filming.value, 0)
+            draw(phone, count: room.phone.count, &lines, encoder)
+        }
+    }
+
+    /// Where the camera was and which way it looked, at each key the phone has passed.
+    @MainActor
+    private func drawKeyViews(_ scene: OnboardingDirector, _ encoder: MTLRenderCommandEncoder) {
+        for key in keys {
+            // Opens once the phone is clear of the key, and gives way when the phone comes back to it.
+            let open = smoothstep(0.03, 0.10, scene.pathTo - key.start)
+                * smoothstep(0.04, 0.10, abs(scene.phoneAt.value - key.start))
+            guard open > 0.01 else { continue }
+            var style = LineUniforms()
+            style.model = OnboardingPose.placement(at: SIMD3(key.ax, key.ay, key.az), facing: OnboardingCameraPath.subject)
+            style.tint = SIMD4(1, 0.271, 0.227, scene.keyViews.value)
+            style.trim = SIMD4(1, 0, 2, 1)
+            style.lens = SIMD4(Self.lens.x, Self.lens.y, 0.24 * open, 0)
+            style.groupsA = SIMD4(0, open, 0, 0)
+            draw(phone, from: viewLines.lowerBound, count: viewLines.count, &style, encoder)
+        }
     }
 
     private func draw(
-        _ mesh: OnbMeshBuffer?,
-        type: MTLPrimitiveType,
-        uniforms: inout OnbUniforms,
-        encoder: MTLRenderCommandEncoder
+        _ buffer: MTLBuffer, from first: Int = 0, count: Int, _ style: inout LineUniforms, _ encoder: MTLRenderCommandEncoder
     ) {
-        guard let mesh, mesh.vertexCount > 0 else { return }
-        encoder.setVertexBuffer(mesh.buffer, offset: 0, index: 0)
-        encoder.setVertexBytes(&uniforms, length: MemoryLayout<OnbUniforms>.stride, index: 1)
-        encoder.drawPrimitives(type: type, vertexStart: 0, vertexCount: mesh.vertexCount)
-    }
-
-    private static func makePipeline(
-        device: MTLDevice,
-        label: String,
-        vertex: MTLFunction,
-        fragment: MTLFunction,
-        colorFormat: MTLPixelFormat,
-        depthFormat: MTLPixelFormat,
-        sampleCount: Int
-    ) -> MTLRenderPipelineState? {
-        let desc = MTLRenderPipelineDescriptor()
-        desc.label = label
-        desc.vertexFunction = vertex
-        desc.fragmentFunction = fragment
-        desc.rasterSampleCount = sampleCount
-        desc.depthAttachmentPixelFormat = depthFormat
-
-        let attachment = desc.colorAttachments[0]
-        attachment?.pixelFormat = colorFormat
-        attachment?.isBlendingEnabled = true
-        attachment?.rgbBlendOperation = .add
-        attachment?.alphaBlendOperation = .add
-        attachment?.sourceRGBBlendFactor = .sourceAlpha
-        attachment?.destinationRGBBlendFactor = .oneMinusSourceAlpha
-        attachment?.sourceAlphaBlendFactor = .one
-        attachment?.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-
-        return try? device.makeRenderPipelineState(descriptor: desc)
-    }
-
-    private static func makeBuffer<T>(
-        device: MTLDevice,
-        _ elements: [T],
-        label: String
-    ) -> OnbMeshBuffer? {
-        guard !elements.isEmpty else { return nil }
-        let buffer = elements.withUnsafeBytes { raw -> MTLBuffer? in
-            guard let base = raw.baseAddress, raw.count > 0 else { return nil }
-            return device.makeBuffer(bytes: base, length: raw.count, options: .storageModeShared)
-        }
-        guard let buffer else { return nil }
-        buffer.label = label
-        return OnbMeshBuffer(buffer: buffer, vertexCount: elements.count)
+        encoder.setVertexBuffer(buffer, offset: first * MemoryLayout<OnboardingLine>.stride, index: 0)
+        encoder.setVertexBytes(&style, length: MemoryLayout<LineUniforms>.stride, index: 2)
+        encoder.setFragmentBytes(&style, length: MemoryLayout<LineUniforms>.stride, index: 2)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: count)
     }
 }
 
-// MARK: - Scene Geometry Builder
+// MARK: - Without Metal
 
-private struct OnbBuiltScene {
-    let trajectory: OnbTrajectorySpline
-    var opaqueLitTris: [OnbVertex] = []
-    var translucentFills: [OnbVertex] = []
-    var translucentLitTris: [OnbVertex] = []
-    var sceneLines: [OnbVertex] = []
-    var structuralTubes: [OnbVertex] = []
-    var lidarPoints: [OnbPoint] = []
-    var frustumOpaqueTris: [OnbVertex] = []
-    var frustumFillTris: [OnbVertex] = []
-    var frustumAccentTris: [OnbVertex] = []
-    var frustumLines: [OnbVertex] = []
-}
+/// The same set as a plain line drawing, for the rare phone state where Metal cannot start.
+private struct OnboardingStillDrawing: View {
+    let state: OnboardingSceneState
 
-private enum OnbSceneBuilder {
-    // Palette (sRGB values matching Onboarding.metal over #000000).
-    private static let inkRGB = SIMD3<Float>(0.949, 0.949, 0.937)    // #F2F2EF
-    private static let tallyRGB = SIMD3<Float>(1.0, 0.2706, 0.2275)  // #FF453A
+    private static let room = OnboardingRoom()
 
-    // Architectural room dimensions (metres, Y-up, centered around (0, 0.9, 0)).
-    private static let wallOuter: Float = -2.00
-    private static let wallInner: Float = -1.85
-    private static let wallEnd: Float = 1.80
-    private static let wallH: Float = 2.40
-    private static let baseH: Float = 0.11
-    private static let baseGapY: Float = 0.092
-    private static let baseRecess: Float = 0.022
-    private static let colMax: Float = -1.63
-    private static let colRecess: Float = 0.016
-
-    // Back-wall doorway.
-    private static let doorX0: Float = 0.14
-    private static let doorX1: Float = 1.02
-    private static let doorH: Float = 2.02
-    private static let doorTrim: Float = 0.055
-
-    // Left-wall tall 3×4 industrial mullioned window.
-    private static let winZ0: Float = -0.42
-    private static let winZ1: Float = 0.72
-    private static let winY0: Float = 0.40
-    private static let winY1: Float = 2.12
-
-    // Foreground-center gallery plinth and VFX lookdev reference props.
-    private static let plinthX0: Float = -0.49
-    private static let plinthX1: Float = 0.49
-    private static let plinthZ0: Float = -0.27
-    private static let plinthZ1: Float = 0.37
-    private static let plinthH: Float = 0.72
-
-    private static let sphereR: Float = 0.13
-    private static let chromeCenter = SIMD3<Float>(-0.28, 0.90, 0.02)
-    private static let greyCenter = SIMD3<Float>(0.02, 0.90, -0.10)
-
-    private static let chartBase = SIMD3<Float>(0.30, 0.721, 0.12)
-    private static let chartYaw: Float = 36.0 * .pi / 180.0
-    private static let chartTilt: Float = 22.0 * .pi / 180.0
-    private static let chartW: Float = 0.24
-    private static let chartH: Float = 0.165
-
-    static func build() -> OnbBuiltScene {
-        let controlPoints: [SIMD3<Float>] = [
-            SIMD3<Float>(-1.18, 1.22, -0.96),
-            SIMD3<Float>(-1.28, 1.44,  0.18),
-            SIMD3<Float>(-0.66, 1.06,  1.22),
-            SIMD3<Float>( 0.42, 0.88,  1.28),
-            SIMD3<Float>( 1.20, 1.18,  0.62),
-            SIMD3<Float>( 1.26, 1.50, -0.34),
-            SIMD3<Float>( 0.76, 1.32, -1.20)
-        ]
-        let trajectory = OnbTrajectorySpline(controlPoints: controlPoints)
-        var scene = OnbBuiltScene(trajectory: trajectory)
-
-        buildRoomShell(into: &scene)
-        buildDoorway(into: &scene)
-        buildWindow(into: &scene)
-        buildPlinthAndProps(into: &scene)
-        buildTrajectory(trajectory, into: &scene)
-        buildCameraFrustum(into: &scene)
-        buildLidarLattice(into: &scene)
-
-        return scene
-    }
-
-    private static func ink(_ alpha: Float) -> SIMD4<Float> {
-        SIMD4<Float>(inkRGB.x, inkRGB.y, inkRGB.z, alpha)
-    }
-
-    private static func tally(_ alpha: Float) -> SIMD4<Float> {
-        SIMD4<Float>(tallyRGB.x, tallyRGB.y, tallyRGB.z, alpha)
-    }
-
-    // MARK: Room Shell
-
-    private static func buildRoomShell(into scene: inout OnbBuiltScene) {
-        let wo = wallOuter
-        let wi = wallInner
-        let we = wallEnd
-        let h = wallH
-        let wr = wi - baseRecess
-        let cm = colMax
-        let cr = cm - colRecess
-        let yFloor: Float = 0.001
-
-        // Bright top section-cut perimeter (continuous L-wall with integrated corner column).
-        let cutColor = ink(0.68)
-        let cutR: Float = 0.0072
-        let topLoop: [SIMD3<Float>] = [
-            SIMD3<Float>(wo, h, wo),
-            SIMD3<Float>(we, h, wo),
-            SIMD3<Float>(we, h, wi),
-            SIMD3<Float>(cm, h, wi),
-            SIMD3<Float>(cm, h, cm),
-            SIMD3<Float>(wi, h, cm),
-            SIMD3<Float>(wi, h, we),
-            SIMD3<Float>(wo, h, we)
-        ]
-        for i in 0..<topLoop.count {
-            let a = topLoop[i]
-            let b = topLoop[(i + 1) % topLoop.count]
-            let radius: Float = (i == 3 || i == 4) ? 0.0066 : cutR
-            addTubeSegment(from: a, to: b, radius: radius, sides: 6, color: cutColor, capped: true, into: &scene.structuralTubes)
-        }
-
-        // Non-overlapping whisper-subtle section-cut cap fills.
-        let pocheTop = ink(0.050)
-        addQuad(
-            SIMD3<Float>(wo, h, wo),
-            SIMD3<Float>(wo, h, wi),
-            SIMD3<Float>(we, h, wi),
-            SIMD3<Float>(we, h, wo),
-            color: pocheTop,
-            into: &scene.translucentFills
-        )
-        addQuad(
-            SIMD3<Float>(wo, h, wi),
-            SIMD3<Float>(wo, h, we),
-            SIMD3<Float>(wi, h, we),
-            SIMD3<Float>(wi, h, wi),
-            color: pocheTop,
-            into: &scene.translucentFills
-        )
-        addQuad(
-            SIMD3<Float>(wi, h, wi),
-            SIMD3<Float>(wi, h, cm),
-            SIMD3<Float>(cm, h, cm),
-            SIMD3<Float>(cm, h, wi),
-            color: pocheTop,
-            into: &scene.translucentFills
-        )
-
-        // Subtle vertical cutaway end-cap fills.
-        let pocheEnd = ink(0.030)
-        addQuad(
-            SIMD3<Float>(we, yFloor, wo),
-            SIMD3<Float>(we, h, wo),
-            SIMD3<Float>(we, h, wi),
-            SIMD3<Float>(we, yFloor, wi),
-            color: pocheEnd,
-            into: &scene.translucentFills
-        )
-        addQuad(
-            SIMD3<Float>(wo, yFloor, we),
-            SIMD3<Float>(wi, yFloor, we),
-            SIMD3<Float>(wi, h, we),
-            SIMD3<Float>(wo, h, we),
-            color: pocheEnd,
-            into: &scene.translucentFills
-        )
-
-        // Primary vertical structural edges.
-        addTubeSegment(
-            from: SIMD3<Float>(wo, yFloor, wo),
-            to: SIMD3<Float>(wo, h, wo),
-            radius: 0.0054,
-            sides: 6,
-            color: ink(0.40),
-            capped: true,
-            into: &scene.structuralTubes
-        )
-        addTubeSegment(
-            from: SIMD3<Float>(we, yFloor, wo),
-            to: SIMD3<Float>(we, h, wo),
-            radius: 0.0056,
-            sides: 6,
-            color: ink(0.48),
-            capped: true,
-            into: &scene.structuralTubes
-        )
-        addTubeSegment(
-            from: SIMD3<Float>(we, baseH, wi),
-            to: SIMD3<Float>(we, h, wi),
-            radius: 0.0056,
-            sides: 6,
-            color: ink(0.52),
-            capped: true,
-            into: &scene.structuralTubes
-        )
-        addTubeSegment(
-            from: SIMD3<Float>(wo, yFloor, we),
-            to: SIMD3<Float>(wo, h, we),
-            radius: 0.0056,
-            sides: 6,
-            color: ink(0.48),
-            capped: true,
-            into: &scene.structuralTubes
-        )
-        addTubeSegment(
-            from: SIMD3<Float>(wi, baseH, we),
-            to: SIMD3<Float>(wi, h, we),
-            radius: 0.0056,
-            sides: 6,
-            color: ink(0.52),
-            capped: true,
-            into: &scene.structuralTubes
-        )
-
-        // Corner column with matching recessed shadow-gap base.
-        addTubeSegment(
-            from: SIMD3<Float>(cm, baseH, cm),
-            to: SIMD3<Float>(cm, h, cm),
-            radius: 0.0046,
-            sides: 6,
-            color: ink(0.40),
-            capped: true,
-            into: &scene.structuralTubes
-        )
-        addLine(SIMD3<Float>(cm, baseH, wi), SIMD3<Float>(cm, h, wi), color: ink(0.30), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(wi, baseH, cm), SIMD3<Float>(wi, h, cm), color: ink(0.30), into: &scene.sceneLines)
-
-        addLine(SIMD3<Float>(cm, baseH, wi), SIMD3<Float>(cm, baseH, cm), color: ink(0.34), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(cm, baseH, cm), SIMD3<Float>(wi, baseH, cm), color: ink(0.34), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(cr, baseH, wr), SIMD3<Float>(cr, baseH, cr), color: ink(0.20), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(cr, baseH, cr), SIMD3<Float>(wr, baseH, cr), color: ink(0.20), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(cr, yFloor, wr), SIMD3<Float>(cr, yFloor, cr), color: ink(0.28), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(cr, yFloor, cr), SIMD3<Float>(wr, yFloor, cr), color: ink(0.28), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(cr, yFloor, cr), SIMD3<Float>(cr, baseH, cr), color: ink(0.28), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(cm, baseH, cm), SIMD3<Float>(cr, baseH, cr), color: ink(0.24), into: &scene.sceneLines)
-
-        // Recessed baseboards (back wall split cleanly around doorway casing; left wall continuous).
-        addBackBaseboard(x0: cm, x1: doorX0 - doorTrim, into: &scene.sceneLines)
-        addBackBaseboard(x0: doorX1 + doorTrim, x1: we, into: &scene.sceneLines)
-        addLeftBaseboard(z0: cm, z1: we, into: &scene.sceneLines)
-
-        // Outer wall floor lines and cutaway-end floor caps.
-        addLine(SIMD3<Float>(wo, yFloor, wo), SIMD3<Float>(doorX0, yFloor, wo), color: ink(0.28), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(doorX1, yFloor, wo), SIMD3<Float>(we, yFloor, wo), color: ink(0.28), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(wo, yFloor, wo), SIMD3<Float>(wo, yFloor, we), color: ink(0.28), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(we, yFloor, wo), SIMD3<Float>(we, yFloor, wr), color: ink(0.38), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(wo, yFloor, we), SIMD3<Float>(wr, yFloor, we), color: ink(0.38), into: &scene.sceneLines)
-
-        // Open-side cutaway room footprint hairline + subtle corner registration L-tick.
-        addLine(SIMD3<Float>(we, yFloor, wi), SIMD3<Float>(we, yFloor, we), color: ink(0.20), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(wi, yFloor, we), SIMD3<Float>(we, yFloor, we), color: ink(0.20), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(we, 0.002, we - 0.11), SIMD3<Float>(we, 0.002, we), color: ink(0.42), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(we - 0.11, 0.002, we), SIMD3<Float>(we, 0.002, we), color: ink(0.42), into: &scene.sceneLines)
-    }
-
-    private static func addBackBaseboard(x0: Float, x1: Float, into lines: inout [OnbVertex]) {
-        let wi = wallInner
-        let wr = wi - baseRecess
-        let y0: Float = 0.001
-        addLine(SIMD3<Float>(x0, baseH, wi), SIMD3<Float>(x1, baseH, wi), color: ink(0.36), into: &lines)
-        addLine(SIMD3<Float>(x0, baseH, wr), SIMD3<Float>(x1, baseH, wr), color: ink(0.20), into: &lines)
-        addLine(SIMD3<Float>(x0, baseGapY, wr), SIMD3<Float>(x1, baseGapY, wr), color: ink(0.16), into: &lines)
-        addLine(SIMD3<Float>(x0, y0, wr), SIMD3<Float>(x1, y0, wr), color: ink(0.30), into: &lines)
-        for x in [x0, x1] {
-            addLine(SIMD3<Float>(x, baseH, wi), SIMD3<Float>(x, baseH, wr), color: ink(0.30), into: &lines)
-            addLine(SIMD3<Float>(x, y0, wr), SIMD3<Float>(x, baseH, wr), color: ink(0.32), into: &lines)
-        }
-    }
-
-    private static func addLeftBaseboard(z0: Float, z1: Float, into lines: inout [OnbVertex]) {
-        let wi = wallInner
-        let wr = wi - baseRecess
-        let y0: Float = 0.001
-        addLine(SIMD3<Float>(wi, baseH, z0), SIMD3<Float>(wi, baseH, z1), color: ink(0.36), into: &lines)
-        addLine(SIMD3<Float>(wr, baseH, z0), SIMD3<Float>(wr, baseH, z1), color: ink(0.20), into: &lines)
-        addLine(SIMD3<Float>(wr, baseGapY, z0), SIMD3<Float>(wr, baseGapY, z1), color: ink(0.16), into: &lines)
-        addLine(SIMD3<Float>(wr, y0, z0), SIMD3<Float>(wr, y0, z1), color: ink(0.30), into: &lines)
-        for z in [z0, z1] {
-            addLine(SIMD3<Float>(wi, baseH, z), SIMD3<Float>(wr, baseH, z), color: ink(0.30), into: &lines)
-            addLine(SIMD3<Float>(wr, y0, z), SIMD3<Float>(wr, baseH, z), color: ink(0.32), into: &lines)
-        }
-    }
-
-    // MARK: Back-Wall Doorway
-
-    private static func buildDoorway(into scene: inout OnbBuiltScene) {
-        let x0 = doorX0
-        let x1 = doorX1
-        let h = doorH
-        let zi = wallInner
-        let zo = wallOuter
-        let y0: Float = 0.001
-
-        // Primary inner portal opening.
-        let frameColor = ink(0.45)
-        addTubeSegment(from: SIMD3<Float>(x0, y0, zi), to: SIMD3<Float>(x0, h, zi), radius: 0.0050, sides: 6, color: frameColor, capped: true, into: &scene.structuralTubes)
-        addTubeSegment(from: SIMD3<Float>(x0, h, zi), to: SIMD3<Float>(x1, h, zi), radius: 0.0050, sides: 6, color: frameColor, capped: true, into: &scene.structuralTubes)
-        addTubeSegment(from: SIMD3<Float>(x1, h, zi), to: SIMD3<Float>(x1, y0, zi), radius: 0.0050, sides: 6, color: frameColor, capped: true, into: &scene.structuralTubes)
-
-        // Outer opening & deep jamb reveals.
-        addLine(SIMD3<Float>(x0, y0, zo), SIMD3<Float>(x0, h, zo), color: ink(0.30), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(x0, h, zo), SIMD3<Float>(x1, h, zo), color: ink(0.30), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(x1, h, zo), SIMD3<Float>(x1, y0, zo), color: ink(0.30), into: &scene.sceneLines)
-
-        addLine(SIMD3<Float>(x0, y0, zi), SIMD3<Float>(x0, y0, zo), color: ink(0.34), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(x0, h, zi), SIMD3<Float>(x0, h, zo), color: ink(0.34), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(x1, h, zi), SIMD3<Float>(x1, h, zo), color: ink(0.34), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(x1, y0, zi), SIMD3<Float>(x1, y0, zo), color: ink(0.34), into: &scene.sceneLines)
-
-        // Clean minimal architrave casing with 45-degree corner miters.
-        let zc = zi + 0.008
-        let cx0 = x0 - doorTrim
-        let cx1 = x1 + doorTrim
-        let ch = h + doorTrim
-        addLine(SIMD3<Float>(cx0, y0, zc), SIMD3<Float>(cx0, ch, zc), color: ink(0.30), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(cx0, ch, zc), SIMD3<Float>(cx1, ch, zc), color: ink(0.30), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(cx1, ch, zc), SIMD3<Float>(cx1, y0, zc), color: ink(0.30), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(cx0, y0, zc), SIMD3<Float>(x0, y0, zc), color: ink(0.28), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(x1, y0, zc), SIMD3<Float>(cx1, y0, zc), color: ink(0.28), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(x0, h, zi), SIMD3<Float>(cx0, ch, zc), color: ink(0.24), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(x1, h, zi), SIMD3<Float>(cx1, ch, zc), color: ink(0.24), into: &scene.sceneLines)
-
-        // Recessed door-stop rebate and crisp threshold.
-        let zs = (zi + zo) * 0.5
-        let inset: Float = 0.015
-        addLine(SIMD3<Float>(x0 + inset, y0, zs), SIMD3<Float>(x0 + inset, h - inset, zs), color: ink(0.24), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(x0 + inset, h - inset, zs), SIMD3<Float>(x1 - inset, h - inset, zs), color: ink(0.24), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(x1 - inset, h - inset, zs), SIMD3<Float>(x1 - inset, y0, zs), color: ink(0.24), into: &scene.sceneLines)
-
-        addLine(SIMD3<Float>(x0, 0.0015, zi), SIMD3<Float>(x1, 0.0015, zi), color: ink(0.22), into: &scene.sceneLines)
-        addLine(SIMD3<Float>(x0, 0.0015, zo), SIMD3<Float>(x1, 0.0015, zo), color: ink(0.18), into: &scene.sceneLines)
-    }
-
-    // MARK: Left-Wall 3×4 Industrial Mullioned Window
-
-    private static func buildWindow(into scene: inout OnbBuiltScene) {
-        let xi = wallInner
-        let xo = wallOuter
-        let z0 = winZ0
-        let z1 = winZ1
-        let y0 = winY0
-        let y1 = winY1
-
-        // Primary inner opening rectangle.
-        let innerCorners = [
-            SIMD3<Float>(xi, y0, z0),
-            SIMD3<Float>(xi, y0, z1),
-            SIMD3<Float>(xi, y1, z1),
-            SIMD3<Float>(xi, y1, z0)
-        ]
-        for i in 0..<4 {
-            addTubeSegment(
-                from: innerCorners[i],
-                to: innerCorners[(i + 1) % 4],
-                radius: 0.0050,
-                sides: 6,
-                color: ink(0.45),
-                capped: true,
-                into: &scene.structuralTubes
+    var body: some View {
+        Canvas { context, size in
+            guard state.stage.height > 1, size.width > 1 else { return }
+            let pose = OnboardingPose(
+                target: SIMD3(0.02, 1.2, 0), azimuth: 0.68, elevation: 0.30, distance: 6.4,
+                focal: Float(min(state.stage.height / 0.66, state.stage.width / 0.62)),
+                centre: SIMD2(Float(state.stage.midX), Float(state.stage.midY))
             )
-        }
-
-        // Outer opening & deep reveal edges.
-        let outerCorners = [
-            SIMD3<Float>(xo, y0, z0),
-            SIMD3<Float>(xo, y0, z1),
-            SIMD3<Float>(xo, y1, z1),
-            SIMD3<Float>(xo, y1, z0)
-        ]
-        for i in 0..<4 {
-            addLine(outerCorners[i], outerCorners[(i + 1) % 4], color: ink(0.30), into: &scene.sceneLines)
-            addLine(innerCorners[i], outerCorners[i], color: ink(0.34), into: &scene.sceneLines)
-        }
-
-        // Subtle projecting architectural sill.
-        addBoxLines(
-            min: SIMD3<Float>(xo - 0.032, y0 - 0.032, z0 - 0.04),
-            max: SIMD3<Float>(xi + 0.024, y0, z1 + 0.04),
-            color: ink(0.34),
-            into: &scene.sceneLines
-        )
-
-        // Recessed steel perimeter frame + glazing bead.
-        let xf: Float = -1.914
-        let xb: Float = -1.938
-        let xm: Float = -1.926
-        let bead: Float = 0.026
-        let gz0 = z0 + bead
-        let gz1 = z1 - bead
-        let gy0 = y0 + bead
-        let gy1 = y1 - bead
-
-        addRectYZ(x: xf, y0: y0, y1: y1, z0: z0, z1: z1, color: ink(0.34), into: &scene.sceneLines)
-        addRectYZ(x: xb, y0: y0, y1: y1, z0: z0, z1: z1, color: ink(0.22), into: &scene.sceneLines)
-        addRectYZ(x: xf, y0: gy0, y1: gy1, z0: gz0, z1: gz1, color: ink(0.32), into: &scene.sceneLines)
-
-        // 2 vertical mullions (3 columns) with subtle steel-section depth line.
-        let cols = 3
-        let innerW = gz1 - gz0
-        for c in 1..<cols {
-            let z = gz0 + innerW * (Float(c) / Float(cols))
-            addLine(SIMD3<Float>(xf, gy0, z), SIMD3<Float>(xf, gy1, z), color: ink(0.46), into: &scene.sceneLines)
-            addLine(SIMD3<Float>(xb, gy0, z), SIMD3<Float>(xb, gy1, z), color: ink(0.24), into: &scene.sceneLines)
-        }
-
-        // 3 horizontal transoms (4 rows) with subtle steel-section depth line.
-        let rows = 4
-        let innerH = gy1 - gy0
-        for r in 1..<rows {
-            let y = gy0 + innerH * (Float(r) / Float(rows))
-            addLine(SIMD3<Float>(xf, y, gz0), SIMD3<Float>(xf, y, gz1), color: ink(0.44), into: &scene.sceneLines)
-            addLine(SIMD3<Float>(xb, y, gz0), SIMD3<Float>(xb, y, gz1), color: ink(0.22), into: &scene.sceneLines)
-        }
-
-        // Whisper-subtle glazing sheen.
-        addQuad(
-            SIMD3<Float>(xm, gy0, gz0),
-            SIMD3<Float>(xm, gy0, gz1),
-            SIMD3<Float>(xm, gy1, gz1),
-            SIMD3<Float>(xm, gy1, gz0),
-            color: ink(0.016),
-            into: &scene.translucentFills
-        )
-    }
-
-    // MARK: Plinth, Chrome & Grey Reference Spheres, and Tilted Chart
-
-    private static func buildPlinthAndProps(into scene: inout OnbBuiltScene) {
-        let x0 = plinthX0
-        let x1 = plinthX1
-        let z0 = plinthZ0
-        let z1 = plinthZ1
-        let h = plinthH
-
-        // Recessed toe-kick matching the room's shadow-gap baseboard.
-        addBoxLines(
-            min: SIMD3<Float>(x0 + 0.06, 0.001, z0 + 0.06),
-            max: SIMD3<Float>(x1 - 0.06, 0.055, z1 - 0.06),
-            color: ink(0.24),
-            into: &scene.sceneLines
-        )
-
-        // Main gallery plinth body.
-        let bx0 = x0 + 0.015
-        let bx1 = x1 - 0.015
-        let bz0 = z0 + 0.015
-        let bz1 = z1 - 0.015
-        let bodyTop: Float = 0.688
-        addBoxLines(
-            min: SIMD3<Float>(bx0, 0.055, bz0),
-            max: SIMD3<Float>(bx1, bodyTop, bz1),
-            color: ink(0.38),
-            into: &scene.sceneLines
-        )
-
-        // Thin floating top-plate reveal pins.
-        let plateBot: Float = 0.696
-        for px in [x0 + 0.032, x1 - 0.032] {
-            for pz in [z0 + 0.032, z1 - 0.032] {
-                addLine(
-                    SIMD3<Float>(px, bodyTop, pz),
-                    SIMD3<Float>(px, plateBot, pz),
-                    color: ink(0.24),
-                    into: &scene.sceneLines
+            let matrix = pose.viewProjection(size: size)
+            func project(_ x: Float, _ y: Float, _ z: Float) -> CGPoint? {
+                let c = matrix * SIMD4(x, y, z, 1)
+                guard c.w > 0.1 else { return nil }
+                return CGPoint(
+                    x: (CGFloat(c.x / c.w) * 0.5 + 0.5) * size.width,
+                    y: (0.5 - CGFloat(c.y / c.w) * 0.5) * size.height
                 )
             }
-        }
-
-        // Top plate underside + corner verticals.
-        let botCorners = [
-            SIMD3<Float>(x0, plateBot, z0),
-            SIMD3<Float>(x1, plateBot, z0),
-            SIMD3<Float>(x1, plateBot, z1),
-            SIMD3<Float>(x0, plateBot, z1)
-        ]
-        let topCorners = [
-            SIMD3<Float>(x0, h, z0),
-            SIMD3<Float>(x1, h, z0),
-            SIMD3<Float>(x1, h, z1),
-            SIMD3<Float>(x0, h, z1)
-        ]
-        for i in 0..<4 {
-            let j = (i + 1) % 4
-            addLine(botCorners[i], botCorners[j], color: ink(0.32), into: &scene.sceneLines)
-            addLine(botCorners[i], topCorners[i], color: ink(0.36), into: &scene.sceneLines)
-            addTubeSegment(
-                from: topCorners[i],
-                to: topCorners[j],
-                radius: 0.0052,
-                sides: 6,
-                color: ink(0.56),
-                capped: true,
-                into: &scene.structuralTubes
-            )
-        }
-
-        // Subtle plinth top surface tone.
-        addQuad(
-            topCorners[0],
-            topCorners[3],
-            topCorners[2],
-            topCorners[1],
-            color: ink(0.030),
-            into: &scene.translucentFills
-        )
-
-        // Chrome (mirror) reference sphere — crisp, brighter wireframe + delicate key-light reflection ring.
-        addLatLongSphere(
-            center: chromeCenter,
-            radius: sphereR,
-            meridians: 6,
-            primeMeridianAlpha: 0.64,
-            meridianAlpha: 0.44,
-            equatorAlpha: 0.68,
-            latitudeAlpha: 0.42,
-            into: &scene.sceneLines
-        )
-        let specDir = simd_normalize(SIMD3<Float>(0.42, 0.72, 0.55))
-        let specU = simd_normalize(simd_cross(SIMD3<Float>(0, 1, 0), specDir))
-        let specV = simd_cross(specDir, specU)
-        let specAngle: Float = 14.0 * .pi / 180.0
-        addCircle(
-            center: chromeCenter + specDir * (sphereR * cos(specAngle)),
-            axisU: specU,
-            axisV: specV,
-            radius: sphereR * sin(specAngle),
-            segments: 20,
-            color: ink(0.72),
-            into: &scene.sceneLines
-        )
-        addUVSphere(
-            center: chromeCenter,
-            radius: sphereR * 0.996,
-            stacks: 16,
-            slices: 24,
-            color: ink(0.025),
-            into: &scene.translucentLitTris
-        )
-        addSphereStand(center: chromeCenter, radius: sphereR, baseY: h + 0.001, alpha: 0.46, into: &scene.sceneLines)
-
-        // 18% neutral grey (matte) reference sphere — calmer wireframe + soft lit matte surface.
-        addLatLongSphere(
-            center: greyCenter,
-            radius: sphereR,
-            meridians: 5,
-            primeMeridianAlpha: 0.28,
-            meridianAlpha: 0.26,
-            equatorAlpha: 0.36,
-            latitudeAlpha: 0.25,
-            into: &scene.sceneLines
-        )
-        addUVSphere(
-            center: greyCenter,
-            radius: sphereR * 0.996,
-            stacks: 18,
-            slices: 28,
-            color: ink(0.095),
-            into: &scene.translucentLitTris
-        )
-        addSphereStand(center: greyCenter, radius: sphereR, baseY: h + 0.001, alpha: 0.35, into: &scene.sceneLines)
-
-        // Tiny tilted 6×4 monochrome reference chart with delicate easel strut.
-        buildReferenceChart(into: &scene)
-    }
-
-    private static func addSphereStand(
-        center: SIMD3<Float>,
-        radius: Float,
-        baseY: Float,
-        alpha: Float,
-        into lines: inout [OnbVertex]
-    ) {
-        let topY = center.y - radius
-        let axisX = SIMD3<Float>(1, 0, 0)
-        let axisZ = SIMD3<Float>(0, 0, 1)
-        addLine(
-            SIMD3<Float>(center.x, baseY, center.z),
-            SIMD3<Float>(center.x, topY, center.z),
-            color: ink(alpha),
-            into: &lines
-        )
-        addCircle(
-            center: SIMD3<Float>(center.x, baseY, center.z),
-            axisU: axisX,
-            axisV: axisZ,
-            radius: 0.044,
-            segments: 24,
-            color: ink(alpha * 0.92),
-            into: &lines
-        )
-        addCircle(
-            center: SIMD3<Float>(center.x, topY + 0.001, center.z),
-            axisU: axisX,
-            axisV: axisZ,
-            radius: 0.017,
-            segments: 16,
-            color: ink(alpha * 0.85),
-            into: &lines
-        )
-    }
-
-    private static func buildReferenceChart(into scene: inout OnbBuiltScene) {
-        let right = SIMD3<Float>(cos(chartYaw), 0, -sin(chartYaw))
-        let fwdHoriz = SIMD3<Float>(sin(chartYaw), 0, cos(chartYaw))
-        let up = SIMD3<Float>(0, cos(chartTilt), 0) - fwdHoriz * sin(chartTilt)
-        let normal = fwdHoriz * cos(chartTilt) + SIMD3<Float>(0, sin(chartTilt), 0)
-
-        let hw = chartW * 0.5
-        let thickness: Float = 0.006
-
-        func pt(_ u: Float, _ v: Float, _ n: Float = 0) -> SIMD3<Float> {
-            chartBase + right * u + up * v + normal * n
-        }
-
-        let front = [pt(-hw, 0), pt(hw, 0), pt(hw, chartH), pt(-hw, chartH)]
-        let back = [pt(-hw, 0, -thickness), pt(hw, 0, -thickness), pt(hw, chartH, -thickness), pt(-hw, chartH, -thickness)]
-
-        for i in 0..<4 {
-            let j = (i + 1) % 4
-            addLine(front[i], front[j], color: ink(0.60), into: &scene.sceneLines)
-            addLine(back[i], back[j], color: ink(0.24), into: &scene.sceneLines)
-            addLine(front[i], back[i], color: ink(0.32), into: &scene.sceneLines)
-        }
-
-        addQuad(front[0], front[1], front[2], front[3], color: ink(0.032), into: &scene.translucentFills)
-
-        // 6×4 reference patch grid (bottom row = neutral grayscale ramp, upper rows = calm tonal patches).
-        let margin: Float = 0.014
-        let gx0 = -hw + margin
-        let gx1 = hw - margin
-        let gy0 = margin
-        let gy1 = chartH - margin
-        let cols = 6
-        let rows = 4
-        let cellW = (gx1 - gx0) / Float(cols)
-        let cellH = (gy1 - gy0) / Float(rows)
-
-        for c in 0...cols {
-            let u = gx0 + cellW * Float(c)
-            addLine(pt(u, gy0, 0.0005), pt(u, gy1, 0.0005), color: ink(0.28), into: &scene.sceneLines)
-        }
-        for r in 0...rows {
-            let v = gy0 + cellH * Float(r)
-            addLine(pt(gx0, v, 0.0005), pt(gx1, v, 0.0005), color: ink(0.28), into: &scene.sceneLines)
-        }
-
-        let patchAlphas: [[Float]] = [
-            [0.145, 0.112, 0.082, 0.055, 0.032, 0.012],
-            [0.030, 0.068, 0.044, 0.120, 0.052, 0.062],
-            [0.072, 0.038, 0.058, 0.026, 0.095, 0.088],
-            [0.036, 0.092, 0.054, 0.042, 0.066, 0.104]
-        ]
-        let pad: Float = 0.003
-        for r in 0..<rows {
-            for c in 0..<cols {
-                let u0 = gx0 + cellW * Float(c) + pad
-                let u1 = gx0 + cellW * Float(c + 1) - pad
-                let v0 = gy0 + cellH * Float(r) + pad
-                let v1 = gy0 + cellH * Float(r + 1) - pad
-                addQuad(
-                    pt(u0, v0, 0.001),
-                    pt(u1, v0, 0.001),
-                    pt(u1, v1, 0.001),
-                    pt(u0, v1, 0.001),
-                    color: ink(patchAlphas[r][c]),
-                    into: &scene.translucentFills
-                )
-            }
-        }
-
-        // Minimal rear easel strut resting on the plinth top.
-        let strutTop = pt(0, chartH * 0.68, -thickness)
-        let strutFoot = chartBase - fwdHoriz * 0.095
-        addLine(strutTop, strutFoot, color: ink(0.32), into: &scene.sceneLines)
-        addLine(strutFoot - right * 0.03, strutFoot + right * 0.03, color: ink(0.28), into: &scene.sceneLines)
-    }
-
-    // MARK: Iconic #FF453A 3D Camera Trajectory
-
-    private static func buildTrajectory(_ spline: OnbTrajectorySpline, into scene: inout OnbBuiltScene) {
-        let sampleCount = 161
-        var points: [SIMD3<Float>] = []
-        points.reserveCapacity(sampleCount)
-        for i in 0..<sampleCount {
-            let s = Float(i) / Float(sampleCount - 1)
-            points.append(spline.sample(at: s))
-        }
-
-        // Crisp 8-sided 3D tube using a parallel-transport (rotation-minimizing) frame.
-        let tubeRadius: Float = 0.016
-        addPolylineTube(
-            points: points,
-            radius: tubeRadius,
-            sides: 8,
-            color: tally(1.0),
-            capped: true,
-            into: &scene.opaqueLitTris
-        )
-
-        // Faint projected floor shadow ribbon (#FF453A at 0.16 alpha).
-        let shadowY: Float = 0.003
-        let shadowHalfW: Float = 0.011
-        let shadowColor = tally(0.16)
-        var perps: [SIMD3<Float>] = []
-        perps.reserveCapacity(sampleCount)
-        var lastPerp = SIMD3<Float>(shadowHalfW, 0, 0)
-        for i in 0..<sampleCount {
-            let prev = points[max(i - 1, 0)]
-            let next = points[min(i + 1, sampleCount - 1)]
-            let d = SIMD2<Float>(next.x - prev.x, next.z - prev.z)
-            let len = simd_length(d)
-            if len > 1e-4 {
-                let t = d / len
-                lastPerp = SIMD3<Float>(-t.y, 0, t.x) * shadowHalfW
-            }
-            perps.append(lastPerp)
-        }
-        for i in 0..<(sampleCount - 1) {
-            let p0 = SIMD3<Float>(points[i].x, shadowY, points[i].z)
-            let p1 = SIMD3<Float>(points[i + 1].x, shadowY, points[i + 1].z)
-            addQuad(
-                p0 - perps[i],
-                p0 + perps[i],
-                p1 + perps[i + 1],
-                p1 - perps[i + 1],
-                color: shadowColor,
-                into: &scene.translucentFills
-            )
-        }
-
-        // 9 evenly spaced keyframes with delicate vertical drop-ticks, floor crosshairs, and precision nodes.
-        let keyframeCount = 9
-        let tickArm: Float = 0.038
-        for k in 0..<keyframeCount {
-            let s = Float(k) / Float(keyframeCount - 1)
-            let p = spline.sample(at: s)
-            let foot = SIMD3<Float>(p.x, 0.0035, p.z)
-            let top = SIMD3<Float>(p.x, max(p.y - tubeRadius, 0.01), p.z)
-
-            addLine(foot, top, colorA: tally(0.14), colorB: tally(0.40), into: &scene.sceneLines)
-            addLine(
-                foot - SIMD3<Float>(tickArm, 0, 0),
-                foot + SIMD3<Float>(tickArm, 0, 0),
-                color: tally(0.32),
-                into: &scene.sceneLines
-            )
-            addLine(
-                foot - SIMD3<Float>(0, 0, tickArm),
-                foot + SIMD3<Float>(0, 0, tickArm),
-                color: tally(0.32),
-                into: &scene.sceneLines
-            )
-
-            addUVSphere(
-                center: p,
-                radius: 0.0225,
-                stacks: 8,
-                slices: 12,
-                color: tally(1.0),
-                into: &scene.opaqueLitTris
-            )
-        }
-    }
-
-    // MARK: Moving Wireframe Camera Frustum (local space, apex at origin, looking down -Z)
-
-    private static func buildCameraFrustum(into scene: inout OnbBuiltScene) {
-        let depth: Float = 0.44
-        let hw: Float = 0.215
-        let hh: Float = 0.121 // 16:9 cinema aspect ratio
-        let z = -depth
-
-        let corners = [
-            SIMD3<Float>(-hw, -hh, z),
-            SIMD3<Float>( hw, -hh, z),
-            SIMD3<Float>( hw,  hh, z),
-            SIMD3<Float>(-hw,  hh, z)
-        ]
-
-        let frameColor = ink(1.0)
-        let borderR: Float = 0.0080
-        let rayR: Float = 0.0064
-
-        for i in 0..<4 {
-            let a = corners[i]
-            let b = corners[(i + 1) % 4]
-            addTubeSegment(from: a, to: b, radius: borderR, sides: 6, color: frameColor, capped: false, into: &scene.frustumOpaqueTris)
-            addUVSphere(center: a, radius: borderR, stacks: 6, slices: 8, color: frameColor, into: &scene.frustumOpaqueTris)
-            addTubeSegment(from: a * 0.055, to: a, radius: rayR, sides: 6, color: frameColor, capped: true, into: &scene.frustumOpaqueTris)
-        }
-
-        // Tiny #FF453A tally dot seated crisply at the optical apex.
-        addUVSphere(
-            center: .zero,
-            radius: 0.032,
-            stacks: 10,
-            slices: 14,
-            color: tally(1.0),
-            into: &scene.frustumOpaqueTris
-        )
-
-        // Very subtle translucent image-plane fill (#F2F2EF at 0.04 alpha).
-        addQuad(
-            corners[0],
-            corners[1],
-            corners[2],
-            corners[3],
-            color: ink(0.04),
-            into: &scene.frustumFillTris
-        )
-
-        // Open-center crosshair ticks on the image plane.
-        let gap: Float = 0.011
-        let arm: Float = 0.040
-        let crossR: Float = 0.0044
-        let crossColor = ink(0.78)
-        addTubeSegment(from: SIMD3<Float>(-arm, 0, z), to: SIMD3<Float>(-gap, 0, z), radius: crossR, sides: 4, color: crossColor, capped: true, into: &scene.frustumAccentTris)
-        addTubeSegment(from: SIMD3<Float>( gap, 0, z), to: SIMD3<Float>( arm, 0, z), radius: crossR, sides: 4, color: crossColor, capped: true, into: &scene.frustumAccentTris)
-        addTubeSegment(from: SIMD3<Float>(0, -arm, z), to: SIMD3<Float>(0, -gap, z), radius: crossR, sides: 4, color: crossColor, capped: true, into: &scene.frustumAccentTris)
-        addTubeSegment(from: SIMD3<Float>(0,  gap, z), to: SIMD3<Float>(0,  arm, z), radius: crossR, sides: 4, color: crossColor, capped: true, into: &scene.frustumAccentTris)
-
-        // Delicate edge-midpoint registration ticks on the image plane.
-        let edgeTick: Float = 0.018
-        let edgeColor = ink(0.42)
-        addLine(SIMD3<Float>(0,  hh, z), SIMD3<Float>(0,  hh - edgeTick, z), color: edgeColor, into: &scene.frustumLines)
-        addLine(SIMD3<Float>(0, -hh, z), SIMD3<Float>(0, -hh + edgeTick, z), color: edgeColor, into: &scene.frustumLines)
-        addLine(SIMD3<Float>(-hw, 0, z), SIMD3<Float>(-hw + edgeTick, 0, z), color: edgeColor, into: &scene.frustumLines)
-        addLine(SIMD3<Float>( hw, 0, z), SIMD3<Float>( hw - edgeTick, 0, z), color: edgeColor, into: &scene.frustumLines)
-    }
-
-    // MARK: Deterministic LiDAR Point Lattice (~1,070 points)
-
-    private static func buildLidarLattice(into scene: inout OnbBuiltScene) {
-        var rng = OnbSplitMix64(seed: 0x5749_544E_4553_5332)
-        var pts: [OnbPoint] = []
-        pts.reserveCapacity(1120)
-
-        // 1. Floor scan grid (excluding corner column and plinth footprint).
-        for ix in 0...20 {
-            let bx = -1.70 + Float(ix) * 0.17
-            for iz in 0...20 {
-                let bz = -1.70 + Float(iz) * 0.17
-                if bx < -1.58 && bz < -1.58 { continue }
-                if bx > plinthX0 - 0.01 && bx < plinthX1 + 0.01 && bz > plinthZ0 - 0.01 && bz < plinthZ1 + 0.01 {
-                    continue
-                }
-                if rng.nextFloat() < 0.03 { continue }
-                let px = bx + rng.nextSigned() * 0.013
-                let pz = bz + rng.nextSigned() * 0.013
-                let py: Float = 0.004 + rng.nextFloat() * 0.0025
-                let radial = min(hypot(px, pz) / 2.45, 1.0)
-                let alpha = OnbMath.lerp(0.28, 0.18, radial) + rng.nextSigned() * 0.025
-                let sizePt: Float = 2.00 + rng.nextFloat() * 0.25
-                pts.append(OnbPoint(pos: SIMD3<Float>(px, py, pz), phase: rng.nextFloat(), baseAlpha: alpha, sizePt: sizePt))
-            }
-        }
-
-        // 2. Back wall scan grid (excluding doorway opening).
-        let backZ = wallInner + 0.008
-        for ix in 0...20 {
-            let bx = -1.52 + Float(ix) * 0.16
-            for iy in 0...13 {
-                let by = 0.18 + Float(iy) * 0.16
-                if bx > doorX0 - 0.06 && bx < doorX1 + 0.06 && by < doorH + 0.06 {
-                    continue
-                }
-                if rng.nextFloat() < 0.03 { continue }
-                let px = bx + rng.nextSigned() * 0.012
-                let py = by + rng.nextSigned() * 0.012
-                let pz = backZ + rng.nextSigned() * 0.003
-                let alpha: Float = 0.25 + rng.nextFloat() * 0.08
-                let sizePt: Float = 2.05 + rng.nextFloat() * 0.24
-                pts.append(OnbPoint(pos: SIMD3<Float>(px, py, pz), phase: rng.nextFloat(), baseAlpha: alpha, sizePt: sizePt))
-            }
-        }
-
-        // 3. Left wall scan grid (excluding tall 3×4 window opening).
-        let leftX = wallInner + 0.008
-        for iz in 0...20 {
-            let bz = -1.52 + Float(iz) * 0.16
-            for iy in 0...13 {
-                let by = 0.18 + Float(iy) * 0.16
-                if bz > winZ0 - 0.04 && bz < winZ1 + 0.04 && by > winY0 - 0.04 && by < winY1 + 0.04 {
-                    continue
-                }
-                if rng.nextFloat() < 0.03 { continue }
-                let px = leftX + rng.nextSigned() * 0.003
-                let py = by + rng.nextSigned() * 0.012
-                let pz = bz + rng.nextSigned() * 0.012
-                let alpha: Float = 0.25 + rng.nextFloat() * 0.08
-                let sizePt: Float = 2.05 + rng.nextFloat() * 0.24
-                pts.append(OnbPoint(pos: SIMD3<Float>(px, py, pz), phase: rng.nextFloat(), baseAlpha: alpha, sizePt: sizePt))
-            }
-        }
-
-        // 4. Corner column interior faces.
-        let colMid = (wallInner + colMax) * 0.5
-        for iy in 0...12 {
-            let by = 0.20 + Float(iy) * 0.17
-            pts.append(OnbPoint(
-                pos: SIMD3<Float>(colMax + 0.007, by + rng.nextSigned() * 0.01, colMid + rng.nextSigned() * 0.01),
-                phase: rng.nextFloat(),
-                baseAlpha: 0.26 + rng.nextFloat() * 0.06,
-                sizePt: 2.00
-            ))
-            pts.append(OnbPoint(
-                pos: SIMD3<Float>(colMid + rng.nextSigned() * 0.01, by + rng.nextSigned() * 0.01, colMax + 0.007),
-                phase: rng.nextFloat(),
-                baseAlpha: 0.26 + rng.nextFloat() * 0.06,
-                sizePt: 2.00
-            ))
-        }
-
-        // 5. Plinth top denser precision scan grid.
-        let chartRight = SIMD3<Float>(cos(chartYaw), 0, -sin(chartYaw))
-        let chartFwd = SIMD3<Float>(sin(chartYaw), 0, cos(chartYaw))
-        for ix in 0...12 {
-            let bx = -0.44 + Float(ix) * (0.88 / 12.0)
-            for iz in 0...7 {
-                let bz = -0.22 + Float(iz) * (0.54 / 7.0)
-                if hypot(bx - chromeCenter.x, bz - chromeCenter.z) < 0.055 { continue }
-                if hypot(bx - greyCenter.x, bz - greyCenter.z) < 0.055 { continue }
-                let rel = SIMD3<Float>(bx - chartBase.x, 0, bz - chartBase.z)
-                let lu = simd_dot(rel, chartRight)
-                let lf = simd_dot(rel, chartFwd)
-                if abs(lu) < chartW * 0.52 && lf > -0.075 && lf < 0.024 { continue }
-                let px = bx + rng.nextSigned() * 0.005
-                let pz = bz + rng.nextSigned() * 0.005
-                let py = plinthH + 0.004 + rng.nextFloat() * 0.0015
-                pts.append(OnbPoint(
-                    pos: SIMD3<Float>(px, py, pz),
-                    phase: rng.nextFloat(),
-                    baseAlpha: 0.32 + rng.nextFloat() * 0.09,
-                    sizePt: 1.88 + rng.nextFloat() * 0.16
-                ))
-            }
-        }
-
-        // 6. Structured Fibonacci scan lattices on the grey (matte, denser) and chrome spheres.
-        appendSpherePoints(
-            center: greyCenter,
-            radius: sphereR,
-            count: 76,
-            minAlpha: 0.28,
-            maxAlpha: 0.42,
-            sizePt: 1.76,
-            rng: &rng,
-            into: &pts
-        )
-        appendSpherePoints(
-            center: chromeCenter,
-            radius: sphereR,
-            count: 58,
-            minAlpha: 0.24,
-            maxAlpha: 0.40,
-            sizePt: 1.70,
-            rng: &rng,
-            into: &pts
-        )
-
-        scene.lidarPoints = pts
-    }
-
-    private static func appendSpherePoints(
-        center: SIMD3<Float>,
-        radius: Float,
-        count: Int,
-        minAlpha: Float,
-        maxAlpha: Float,
-        sizePt: Float,
-        rng: inout OnbSplitMix64,
-        into pts: inout [OnbPoint]
-    ) {
-        let goldenAngle = Float.pi * (3.0 - sqrt(5.0))
-        let scanBiasDir = simd_normalize(SIMD3<Float>(0.45, 0.65, 0.61))
-        for i in 0..<count {
-            let y = 1.0 - (Float(i) + 0.5) * (2.0 / Float(count))
-            let ring = sqrt(max(0, 1.0 - y * y))
-            let theta = goldenAngle * Float(i) + rng.nextSigned() * 0.055
-            let raw = SIMD3<Float>(
-                cos(theta) * ring,
-                y + rng.nextSigned() * 0.024,
-                sin(theta) * ring
-            )
-            let dir = simd_normalize(raw)
-            let pos = center + dir * (radius + 0.002 + rng.nextSigned() * 0.0014)
-            let facing = max(0, simd_dot(dir, scanBiasDir))
-            let alpha = OnbMath.lerp(minAlpha, maxAlpha, facing)
-            pts.append(OnbPoint(
-                pos: pos,
-                phase: rng.nextFloat(),
-                baseAlpha: alpha,
-                sizePt: sizePt + rng.nextSigned() * 0.08
-            ))
-        }
-    }
-
-    // MARK: Primitive Helpers
-
-    private static func addLine(
-        _ a: SIMD3<Float>,
-        _ b: SIMD3<Float>,
-        color: SIMD4<Float>,
-        into out: inout [OnbVertex]
-    ) {
-        out.append(OnbVertex(pos: a, color: color))
-        out.append(OnbVertex(pos: b, color: color))
-    }
-
-    private static func addLine(
-        _ a: SIMD3<Float>,
-        _ b: SIMD3<Float>,
-        colorA: SIMD4<Float>,
-        colorB: SIMD4<Float>,
-        into out: inout [OnbVertex]
-    ) {
-        out.append(OnbVertex(pos: a, color: colorA))
-        out.append(OnbVertex(pos: b, color: colorB))
-    }
-
-    private static func addRectYZ(
-        x: Float,
-        y0: Float,
-        y1: Float,
-        z0: Float,
-        z1: Float,
-        color: SIMD4<Float>,
-        into out: inout [OnbVertex]
-    ) {
-        let p0 = SIMD3<Float>(x, y0, z0)
-        let p1 = SIMD3<Float>(x, y0, z1)
-        let p2 = SIMD3<Float>(x, y1, z1)
-        let p3 = SIMD3<Float>(x, y1, z0)
-        addLine(p0, p1, color: color, into: &out)
-        addLine(p1, p2, color: color, into: &out)
-        addLine(p2, p3, color: color, into: &out)
-        addLine(p3, p0, color: color, into: &out)
-    }
-
-    private static func addBoxLines(
-        min lo: SIMD3<Float>,
-        max hi: SIMD3<Float>,
-        color: SIMD4<Float>,
-        into out: inout [OnbVertex]
-    ) {
-        let b = [
-            SIMD3<Float>(lo.x, lo.y, lo.z),
-            SIMD3<Float>(hi.x, lo.y, lo.z),
-            SIMD3<Float>(hi.x, lo.y, hi.z),
-            SIMD3<Float>(lo.x, lo.y, hi.z)
-        ]
-        let t = [
-            SIMD3<Float>(lo.x, hi.y, lo.z),
-            SIMD3<Float>(hi.x, hi.y, lo.z),
-            SIMD3<Float>(hi.x, hi.y, hi.z),
-            SIMD3<Float>(lo.x, hi.y, hi.z)
-        ]
-        for i in 0..<4 {
-            let j = (i + 1) % 4
-            addLine(b[i], b[j], color: color, into: &out)
-            addLine(t[i], t[j], color: color, into: &out)
-            addLine(b[i], t[i], color: color, into: &out)
-        }
-    }
-
-    private static func addQuad(
-        _ a: SIMD3<Float>,
-        _ b: SIMD3<Float>,
-        _ c: SIMD3<Float>,
-        _ d: SIMD3<Float>,
-        color: SIMD4<Float>,
-        into out: inout [OnbVertex]
-    ) {
-        let rawN = simd_cross(b - a, c - a)
-        let lenSq = simd_length_squared(rawN)
-        let n = lenSq > 1e-10 ? rawN / sqrt(lenSq) : SIMD3<Float>(0, 1, 0)
-        out.append(OnbVertex(pos: a, normal: n, color: color))
-        out.append(OnbVertex(pos: b, normal: n, color: color))
-        out.append(OnbVertex(pos: c, normal: n, color: color))
-        out.append(OnbVertex(pos: a, normal: n, color: color))
-        out.append(OnbVertex(pos: c, normal: n, color: color))
-        out.append(OnbVertex(pos: d, normal: n, color: color))
-    }
-
-    private static func addCircle(
-        center: SIMD3<Float>,
-        axisU: SIMD3<Float>,
-        axisV: SIMD3<Float>,
-        radius: Float,
-        segments: Int,
-        color: SIMD4<Float>,
-        into out: inout [OnbVertex]
-    ) {
-        guard segments >= 3, radius > 1e-5 else { return }
-        let step = (2.0 * Float.pi) / Float(segments)
-        var prev = center + axisU * radius
-        for i in 1...segments {
-            let angle = (i == segments) ? 0 : Float(i) * step
-            let curr = center + (axisU * cos(angle) + axisV * sin(angle)) * radius
-            addLine(prev, curr, color: color, into: &out)
-            prev = curr
-        }
-    }
-
-    private static func addLatLongSphere(
-        center: SIMD3<Float>,
-        radius: Float,
-        meridians: Int,
-        primeMeridianAlpha: Float,
-        meridianAlpha: Float,
-        equatorAlpha: Float,
-        latitudeAlpha: Float,
-        into out: inout [OnbVertex]
-    ) {
-        let axisX = SIMD3<Float>(1, 0, 0)
-        let axisY = SIMD3<Float>(0, 1, 0)
-        let axisZ = SIMD3<Float>(0, 0, 1)
-        let segments = 40
-
-        let latitudesDeg: [Float] = [-60, -30, 0, 30, 60]
-        for deg in latitudesDeg {
-            let rad = deg * .pi / 180.0
-            let y = center.y + radius * sin(rad)
-            let ringR = radius * cos(rad)
-            let alpha: Float = (deg == 0) ? equatorAlpha : (abs(deg) > 45 ? latitudeAlpha * 0.88 : latitudeAlpha)
-            addCircle(
-                center: SIMD3<Float>(center.x, y, center.z),
-                axisU: axisX,
-                axisV: axisZ,
-                radius: ringR,
-                segments: segments,
-                color: ink(alpha),
-                into: &out
-            )
-        }
-
-        for m in 0..<meridians {
-            let az = Float.pi * Float(m) / Float(meridians)
-            let axisU = SIMD3<Float>(cos(az), 0, sin(az))
-            let isPrime = (m == 0) || (meridians % 2 == 0 && m == meridians / 2)
-            let alpha = isPrime ? primeMeridianAlpha : meridianAlpha
-            addCircle(
-                center: center,
-                axisU: axisU,
-                axisV: axisY,
-                radius: radius,
-                segments: segments,
-                color: ink(alpha),
-                into: &out
-            )
-        }
-    }
-
-    private static func addTubeSegment(
-        from a: SIMD3<Float>,
-        to b: SIMD3<Float>,
-        radius: Float,
-        sides: Int,
-        color: SIMD4<Float>,
-        capped: Bool,
-        into out: inout [OnbVertex]
-    ) {
-        let delta = b - a
-        let len = simd_length(delta)
-        guard len > 1e-5, sides >= 3 else { return }
-        let t = delta / len
-        let ref = abs(t.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
-        let n = simd_normalize(simd_cross(ref, t))
-        let bn = simd_cross(t, n)
-
-        let step = (2.0 * Float.pi) / Float(sides)
-        for j in 0..<sides {
-            let th0 = Float(j) * step
-            let th1 = Float((j + 1) % sides) * step
-            let d0 = n * cos(th0) + bn * sin(th0)
-            let d1 = n * cos(th1) + bn * sin(th1)
-
-            let v00 = a + d0 * radius
-            let v01 = a + d1 * radius
-            let v11 = b + d1 * radius
-            let v10 = b + d0 * radius
-
-            out.append(OnbVertex(pos: v00, normal: d0, color: color))
-            out.append(OnbVertex(pos: v01, normal: d1, color: color))
-            out.append(OnbVertex(pos: v11, normal: d1, color: color))
-
-            out.append(OnbVertex(pos: v00, normal: d0, color: color))
-            out.append(OnbVertex(pos: v11, normal: d1, color: color))
-            out.append(OnbVertex(pos: v10, normal: d0, color: color))
-
-            if capped {
-                out.append(OnbVertex(pos: a, normal: -t, color: color))
-                out.append(OnbVertex(pos: v01, normal: -t, color: color))
-                out.append(OnbVertex(pos: v00, normal: -t, color: color))
-
-                out.append(OnbVertex(pos: b, normal: t, color: color))
-                out.append(OnbVertex(pos: v10, normal: t, color: color))
-                out.append(OnbVertex(pos: v11, normal: t, color: color))
-            }
-        }
-    }
-
-    private static func addPolylineTube(
-        points: [SIMD3<Float>],
-        radius: Float,
-        sides: Int,
-        color: SIMD4<Float>,
-        capped: Bool,
-        into out: inout [OnbVertex]
-    ) {
-        let count = points.count
-        guard count >= 2, sides >= 3 else { return }
-
-        var tangents = [SIMD3<Float>](repeating: SIMD3<Float>(0, 0, 1), count: count)
-        for i in 0..<count {
-            let prev = points[max(i - 1, 0)]
-            let next = points[min(i + 1, count - 1)]
-            let d = next - prev
-            let len = simd_length(d)
-            tangents[i] = len > 1e-6 ? (d / len) : (i > 0 ? tangents[i - 1] : SIMD3<Float>(0, 0, 1))
-        }
-
-        // Parallel-transport (Bishop) frame for twist-free shading across S-curve inflections.
-        var normals = [SIMD3<Float>](repeating: .zero, count: count)
-        var binormals = [SIMD3<Float>](repeating: .zero, count: count)
-        let ref = abs(tangents[0].y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
-        normals[0] = simd_normalize(simd_cross(ref, tangents[0]))
-        binormals[0] = simd_normalize(simd_cross(tangents[0], normals[0]))
-
-        for i in 1..<count {
-            let tPrev = tangents[i - 1]
-            let tCurr = tangents[i]
-            let axis = simd_cross(tPrev, tCurr)
-            let sinA = simd_length(axis)
-            let cosA = min(max(simd_dot(tPrev, tCurr), -1), 1)
-            let transported: SIMD3<Float>
-            if sinA > 1e-5 {
-                let k = axis / sinA
-                let v = normals[i - 1]
-                transported = v * cosA + simd_cross(k, v) * sinA + k * (simd_dot(k, v) * (1.0 - cosA))
-            } else {
-                transported = normals[i - 1]
-            }
-            let ortho = transported - tCurr * simd_dot(transported, tCurr)
-            let orthoLen = simd_length(ortho)
-            let n = orthoLen > 1e-6 ? (ortho / orthoLen) : normals[i - 1]
-            normals[i] = n
-            binormals[i] = simd_normalize(simd_cross(tCurr, n))
-        }
-
-        let step = (2.0 * Float.pi) / Float(sides)
-        var cosTable = [Float](repeating: 0, count: sides)
-        var sinTable = [Float](repeating: 0, count: sides)
-        for j in 0..<sides {
-            let angle = Float(j) * step
-            cosTable[j] = cos(angle)
-            sinTable[j] = sin(angle)
-        }
-
-        var ringDirs = [SIMD3<Float>](repeating: .zero, count: count * sides)
-        var ringPos = [SIMD3<Float>](repeating: .zero, count: count * sides)
-        for i in 0..<count {
-            let base = i * sides
-            let p = points[i]
-            let n = normals[i]
-            let bn = binormals[i]
-            for j in 0..<sides {
-                let d = n * cosTable[j] + bn * sinTable[j]
-                ringDirs[base + j] = d
-                ringPos[base + j] = p + d * radius
-            }
-        }
-
-        out.reserveCapacity(out.count + (count - 1) * sides * 6 + (capped ? sides * 6 : 0))
-        for i in 0..<(count - 1) {
-            let r0 = i * sides
-            let r1 = (i + 1) * sides
-            for j in 0..<sides {
-                let jn = (j + 1) % sides
-                let i00 = r0 + j
-                let i01 = r0 + jn
-                let i11 = r1 + jn
-                let i10 = r1 + j
-
-                out.append(OnbVertex(pos: ringPos[i00], normal: ringDirs[i00], color: color))
-                out.append(OnbVertex(pos: ringPos[i01], normal: ringDirs[i01], color: color))
-                out.append(OnbVertex(pos: ringPos[i11], normal: ringDirs[i11], color: color))
-
-                out.append(OnbVertex(pos: ringPos[i00], normal: ringDirs[i00], color: color))
-                out.append(OnbVertex(pos: ringPos[i11], normal: ringDirs[i11], color: color))
-                out.append(OnbVertex(pos: ringPos[i10], normal: ringDirs[i10], color: color))
-            }
-        }
-
-        if capped {
-            let startCenter = points[0]
-            let startN = -tangents[0]
-            let endCenter = points[count - 1]
-            let endN = tangents[count - 1]
-            let endBase = (count - 1) * sides
-            for j in 0..<sides {
-                let jn = (j + 1) % sides
-                out.append(OnbVertex(pos: startCenter, normal: startN, color: color))
-                out.append(OnbVertex(pos: ringPos[jn], normal: startN, color: color))
-                out.append(OnbVertex(pos: ringPos[j], normal: startN, color: color))
-
-                out.append(OnbVertex(pos: endCenter, normal: endN, color: color))
-                out.append(OnbVertex(pos: ringPos[endBase + j], normal: endN, color: color))
-                out.append(OnbVertex(pos: ringPos[endBase + jn], normal: endN, color: color))
-            }
-        }
-    }
-
-    private static func addUVSphere(
-        center: SIMD3<Float>,
-        radius: Float,
-        stacks: Int,
-        slices: Int,
-        color: SIMD4<Float>,
-        into out: inout [OnbVertex]
-    ) {
-        guard stacks >= 3, slices >= 3 else { return }
-        func unit(_ phi: Float, _ theta: Float) -> SIMD3<Float> {
-            let sp = sin(phi)
-            return SIMD3<Float>(sp * cos(theta), -cos(phi), sp * sin(theta))
-        }
-
-        let dPhi = Float.pi / Float(stacks)
-        let dTheta = (2.0 * Float.pi) / Float(slices)
-
-        for i in 0..<stacks {
-            let phi0 = Float(i) * dPhi
-            let phi1 = Float(i + 1) * dPhi
-            for j in 0..<slices {
-                let th0 = Float(j) * dTheta
-                let th1 = Float((j + 1) % slices) * dTheta
-
-                let n00 = unit(phi0, th0)
-                let n10 = unit(phi1, th0)
-                let n11 = unit(phi1, th1)
-                let n01 = unit(phi0, th1)
-
-                if i < stacks - 1 {
-                    out.append(OnbVertex(pos: center + n00 * radius, normal: n00, color: color))
-                    out.append(OnbVertex(pos: center + n10 * radius, normal: n10, color: color))
-                    out.append(OnbVertex(pos: center + n11 * radius, normal: n11, color: color))
-                }
-                if i > 0 {
-                    out.append(OnbVertex(pos: center + n00 * radius, normal: n00, color: color))
-                    out.append(OnbVertex(pos: center + n11 * radius, normal: n11, color: color))
-                    out.append(OnbVertex(pos: center + n01 * radius, normal: n01, color: color))
+            func stroke(_ lines: [OnboardingLine], _ color: Color, _ strength: Double) {
+                for line in lines where line.start != line.end || line.group == 0 {
+                    guard let a = project(line.ax, line.ay, line.az), let b = project(line.bx, line.by, line.bz) else { continue }
+                    var path = Path()
+                    path.move(to: a)
+                    path.addLine(to: b)
+                    context.stroke(path, with: .color(color.opacity(Double(line.alpha) * strength)), lineWidth: CGFloat(line.width))
                 }
             }
+            stroke(Self.room.edges, WT.ink, 0.6)
+            stroke(Self.room.path, WT.tally, 1)
         }
-    }
-}
-
-// MARK: - Arc-Length Parameterized Centripetal Catmull-Rom Spline
-
-private struct OnbTrajectorySpline {
-    private let padded: [SIMD3<Float>]
-    private let segmentCount: Int
-    private let cumulativeLengths: [Float]
-    private let totalLength: Float
-
-    init(controlPoints: [SIMD3<Float>]) {
-        precondition(controlPoints.count >= 2)
-        let first = controlPoints[0] * 2.0 - controlPoints[1]
-        let last = controlPoints[controlPoints.count - 1] * 2.0 - controlPoints[controlPoints.count - 2]
-        var pts: [SIMD3<Float>] = [first]
-        pts.append(contentsOf: controlPoints)
-        pts.append(last)
-
-        self.padded = pts
-        self.segmentCount = controlPoints.count - 1
-
-        let tableSteps = 480
-        var lengths = [Float](repeating: 0, count: tableSteps + 1)
-        var prev = Self.evaluate(padded: pts, segmentCount: segmentCount, u: 0)
-        var accum: Float = 0
-        for i in 1...tableSteps {
-            let u = Float(i) / Float(tableSteps)
-            let curr = Self.evaluate(padded: pts, segmentCount: segmentCount, u: u)
-            accum += simd_distance(prev, curr)
-            lengths[i] = accum
-            prev = curr
+        .mask {
+            LinearGradient(colors: [.black, .clear], startPoint: .center, endPoint: .bottom)
         }
-        self.cumulativeLengths = lengths
-        self.totalLength = max(accum, 1e-5)
-    }
-
-    func sample(at normalizedArcLength: Float) -> SIMD3<Float> {
-        let s = min(max(normalizedArcLength, 0), 1)
-        let targetLen = s * totalLength
-
-        var lo = 0
-        var hi = cumulativeLengths.count - 1
-        while lo + 1 < hi {
-            let mid = (lo + hi) / 2
-            if cumulativeLengths[mid] <= targetLen {
-                lo = mid
-            } else {
-                hi = mid
-            }
-        }
-
-        let l0 = cumulativeLengths[lo]
-        let l1 = cumulativeLengths[hi]
-        let frac = (l1 - l0) > 1e-6 ? (targetLen - l0) / (l1 - l0) : 0
-        let u = (Float(lo) + frac) / Float(cumulativeLengths.count - 1)
-        return Self.evaluate(padded: padded, segmentCount: segmentCount, u: u)
-    }
-
-    private static func evaluate(
-        padded: [SIMD3<Float>],
-        segmentCount: Int,
-        u: Float
-    ) -> SIMD3<Float> {
-        let clamped = min(max(u, 0), 1)
-        let scaled = clamped * Float(segmentCount)
-        let seg = min(Int(scaled), segmentCount - 1)
-        let localT = scaled - Float(seg)
-
-        let p0 = padded[seg]
-        let p1 = padded[seg + 1]
-        let p2 = padded[seg + 2]
-        let p3 = padded[seg + 3]
-
-        let t0: Float = 0
-        let t1 = t0 + sqrt(max(simd_distance(p0, p1), 1e-4))
-        let t2 = t1 + sqrt(max(simd_distance(p1, p2), 1e-4))
-        let t3 = t2 + sqrt(max(simd_distance(p2, p3), 1e-4))
-        let t = OnbMath.lerp(t1, t2, localT)
-
-        let a1 = p0 * ((t1 - t) / (t1 - t0)) + p1 * ((t - t0) / (t1 - t0))
-        let a2 = p1 * ((t2 - t) / (t2 - t1)) + p2 * ((t - t1) / (t2 - t1))
-        let a3 = p2 * ((t3 - t) / (t3 - t2)) + p3 * ((t - t2) / (t3 - t2))
-
-        let b1 = a1 * ((t2 - t) / (t2 - t0)) + a2 * ((t - t0) / (t2 - t0))
-        let b2 = a2 * ((t3 - t) / (t3 - t1)) + a3 * ((t - t1) / (t3 - t1))
-
-        return b1 * ((t2 - t) / (t2 - t1)) + b2 * ((t - t1) / (t2 - t1))
-    }
-}
-
-// MARK: - Deterministic PRNG & Matrix Math
-
-private struct OnbSplitMix64 {
-    private var state: UInt64
-
-    init(seed: UInt64) {
-        self.state = seed
-    }
-
-    mutating func next() -> UInt64 {
-        state &+= 0x9E37_79B9_7F4A_7C15
-        var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-        return z ^ (z >> 31)
-    }
-
-    mutating func nextFloat() -> Float {
-        Float(next() >> 40) * (1.0 / 16_777_216.0)
-    }
-
-    mutating func nextSigned() -> Float {
-        nextFloat() * 2.0 - 1.0
-    }
-}
-
-private enum OnbMath {
-    static func lerp(_ a: Float, _ b: Float, _ t: Float) -> Float {
-        a + (b - a) * t
-    }
-
-    static func lerp(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ t: Float) -> SIMD3<Float> {
-        a + (b - a) * t
-    }
-
-    static func lookAt(eye: SIMD3<Float>, target: SIMD3<Float>, up: SIMD3<Float>) -> simd_float4x4 {
-        let f = simd_normalize(target - eye)
-        let s = simd_normalize(simd_cross(f, up))
-        let u = simd_cross(s, f)
-        return simd_float4x4(columns: (
-            SIMD4<Float>(s.x, u.x, -f.x, 0),
-            SIMD4<Float>(s.y, u.y, -f.y, 0),
-            SIMD4<Float>(s.z, u.z, -f.z, 0),
-            SIMD4<Float>(-simd_dot(s, eye), -simd_dot(u, eye), simd_dot(f, eye), 1)
-        ))
-    }
-
-    static func perspective(tanHalfY: Float, aspect: Float, nearZ: Float, farZ: Float) -> simd_float4x4 {
-        let sy = 1.0 / tanHalfY
-        let sx = sy / aspect
-        let zRange = farZ - nearZ
-        return simd_float4x4(columns: (
-            SIMD4<Float>(sx, 0, 0, 0),
-            SIMD4<Float>(0, sy, 0, 0),
-            SIMD4<Float>(0, 0, -farZ / zRange, -1),
-            SIMD4<Float>(0, 0, -(farZ * nearZ) / zRange, 0)
-        ))
-    }
-
-    static func aimMatrix(from position: SIMD3<Float>, toward target: SIMD3<Float>) -> simd_float4x4 {
-        let delta = target - position
-        let len = simd_length(delta)
-        let f = len > 1e-5 ? (delta / len) : SIMD3<Float>(0, 0, -1)
-        let worldUp = abs(f.y) < 0.99 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(0, 0, 1)
-        let r = simd_normalize(simd_cross(f, worldUp))
-        let u = simd_cross(r, f)
-        return simd_float4x4(columns: (
-            SIMD4<Float>(r.x, r.y, r.z, 0),
-            SIMD4<Float>(u.x, u.y, u.z, 0),
-            SIMD4<Float>(-f.x, -f.y, -f.z, 0),
-            SIMD4<Float>(position.x, position.y, position.z, 1)
-        ))
+        .background(Color.black)
     }
 }

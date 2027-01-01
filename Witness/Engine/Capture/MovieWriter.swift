@@ -539,7 +539,7 @@ final class MovieWriter: @unchecked Sendable {
 
         let isProRes = isProResCodec(codecType)
         var enabledProVideoStorage = false
-        if #available(iOS 27.0, *),
+        if #available(iOS 27.0, *), ShippedAPI.proVideoStorageBusyReasons,
            allowProVideoStorage,
            config.isInternalStorage,
            isProRes,

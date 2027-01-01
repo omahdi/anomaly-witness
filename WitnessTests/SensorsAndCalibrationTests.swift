@@ -97,6 +97,49 @@ struct SensorsAndCalibrationTests {
         #expect(other.seconds == nil && other.source == "unmeasured")
     }
 
+    @Test("Saved calibration skips implausible references and focal lengths without losing the other lenses")
+    func savedCalibrationNumbers() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let cards = """
+        {
+          "x":{"fx":1000,"fy":1000,"cx":500,"cy":500,"reference":[1e300,1000]},
+          "y":{"fx":1,"fy":1,"cx":1,"cy":1,"reference":[1e20,1]},
+          "z":{"fx":1e300,"fy":1000,"cx":500,"cy":500,"reference":[1000,1000]},
+          "badHeight":{"fx":1000,"fy":1000,"cx":500,"cy":500,"reference":[1000,1e300]},
+          "missing":{"fx":1000,"fy":1000,"cx":500,"cy":500},
+          "short":{"fx":1000,"fy":1000,"cx":500,"cy":500,"reference":[1000]},
+          "valid":{"fx":1000,"fy":1000,"cx":500,"cy":500,"reference":[1000,1000]}
+        }
+        """
+        try Data(cards.utf8).write(to: url)
+        let summaries = LensCalibrationEngine.loadSummaries(from: url, model: "")
+        #expect(summaries.map(\.displayName) == ["missing", "short", "valid (31 mm)"])
+        #expect(summaries.map(\.refWidth) == [0, 0, 1000])
+        #expect(summaries.map(\.refHeight) == [0, 0, 1000])
+    }
+
+    @Test("Legacy rotation wraps before snapping and preserves rounding for negative angles")
+    func extremeRotation() {
+        #expect(VideoDeveloper.normalizeRotation(Int.max) == 0)
+        #expect(VideoDeveloper.normalizeRotation(Int.min) == 0)
+        #expect(VideoDeveloper.normalizeRotation(-45) == 270)
+        #expect(VideoDeveloper.normalizeRotation(450) == 90)
+    }
+
+    @Test("Restored speed and script size use the same labels as missing settings")
+    func restoredLabels() {
+        var saved = StorageManager.SavedBookmark(id: "test", name: "", bookmarkData: Data(), lastMeasuredMBps: -1e20)
+        #expect(saved.slowWriteSpeedMBps == nil)
+        saved.lastMeasuredMBps = 119.9
+        #expect(saved.slowWriteSpeedMBps == 119)
+        saved.lastMeasuredMBps = 120
+        #expect(saved.slowWriteSpeedMBps == nil)
+        #expect(PrompterEditorSheet.textSizeLabel(1e300) == "26 pt")
+        #expect(PrompterEditorSheet.textSizeLabel(.nan) == "26 pt")
+        #expect(PrompterEditorSheet.textSizeLabel(20.5) == "21 pt")
+    }
+
     @Test("TurnMath.displayOrientation matches Viewfinder.metal for all 8 rotations and flips")
     func turnMathDisplayOrientation() throws {
         // Forward map raw (u, v) -> viewport (x, y) in normalized top-left coordinates.

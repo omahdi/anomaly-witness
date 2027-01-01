@@ -185,7 +185,7 @@ struct ScriptProjectDetailView: View {
                 Button("Write Script", systemImage: "pencil") { isEditing = true }
                     .accessibilityIdentifier("script.write")
             } else {
-                ScriptFormattedBodyView(text: script.body)
+                ScriptFormattedBodyView(text: script.body, isCollapsed: isCollapsed)
                     .fixedSize(horizontal: false, vertical: true)
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.height

@@ -136,23 +136,26 @@ enum ParcelExporter {
             ?? detail.videos.first
         let rawVideoURL = sourceVideoURL ?? rawVideoRef?.url ?? bundle.primaryVideoURL
 
+        func validSize(_ size: CGSize) -> Bool {
+            (1...65_536).contains(size.width) && (1...65_536).contains(size.height)
+        }
         var trackSize: CGSize?
         var trackTurn: Int?
         var trackFPS: Double?
         if let rawVideoURL, fm.fileExists(atPath: rawVideoURL.path),
            let vTrack = try? await AVURLAsset(url: rawVideoURL).loadTracks(withMediaType: .video).first,
            let (sz, tf, rate) = try? await vTrack.load(.naturalSize, .preferredTransform, .nominalFrameRate) {
-            if sz.width > 0 && sz.height > 0 { trackSize = sz }
-            trackTurn = normalizeTurn(Int((atan2(tf.b, tf.a) * 180.0 / .pi).rounded()))
-            if rate.isFinite && rate > 0 { trackFPS = Double(rate) }
+            if validSize(sz) { trackSize = sz }
+            trackTurn = SafeNumber.int(Double(atan2(tf.b, tf.a) * 180.0 / .pi)).map(normalizeTurn)
+            trackFPS = SafeNumber.double(Double(rate), in: SafeNumber.fpsRange)
         }
 
         var devSize: CGSize?
         var devFPS: Double?
         if let dTrack = try? await AVURLAsset(url: developedVideoURL).loadTracks(withMediaType: .video).first,
            let (sz, rate) = try? await dTrack.load(.naturalSize, .nominalFrameRate) {
-            if sz.width > 0 && sz.height > 0 { devSize = sz }
-            if rate.isFinite && rate > 0 { devFPS = Double(rate) }
+            if validSize(sz) { devSize = sz }
+            devFPS = SafeNumber.double(Double(rate), in: SafeNumber.fpsRange)
         }
 
         let rawWidth: Double
@@ -160,13 +163,13 @@ enum ParcelExporter {
         if let ts = trackSize {
             rawWidth = Double(ts.width)
             rawHeight = Double(ts.height)
-        } else if let ref = rawVideoRef, ref.width > 0, ref.height > 0 {
+        } else if let ref = rawVideoRef, SafeNumber.pixelRange.contains(ref.width), SafeNumber.pixelRange.contains(ref.height) {
             rawWidth = Double(ref.width)
             rawHeight = Double(ref.height)
-        } else if mesh.imageSize.width > 0, mesh.imageSize.height > 0 {
+        } else if validSize(mesh.imageSize) {
             rawWidth = Double(mesh.imageSize.width)
             rawHeight = Double(mesh.imageSize.height)
-        } else if let first = rawPoses.first, first.cx > 1, first.cy > 1 {
+        } else if let first = rawPoses.first, first.cx > 1, first.cy > 1, first.cx <= 32_768, first.cy <= 32_768 {
             rawWidth = Double(first.cx * 2)
             rawHeight = Double(first.cy * 2)
         } else if let ds = devSize {
@@ -453,7 +456,7 @@ enum ParcelExporter {
 
     /// Converts a floating-point FPS into Blender's `(fps: Int, fps_base: Double)` pair (exact NTSC `1.001`).
     static func blenderFrameRate(for fps: Double) -> (fps: Int, fpsBase: Double) {
-        let clean = (fps.isFinite && fps >= 1.0) ? fps : 30.0
+        let clean = resolveFPS(detailFPS: fps, trackFPS: nil, poses: [])
         let ntsc: [(target: Double, num: Int)] = [
             (24000.0 / 1001.0, 24),
             (30000.0 / 1001.0, 30),
@@ -480,7 +483,7 @@ enum ParcelExporter {
         guard let first = poses.first else { return [] }
         let t0 = first.tHost
         let normTurn = normalizeTurn(turn)
-        let safeFPS = (fps.isFinite && fps > 0) ? fps : 30.0
+        let safeFPS = SafeNumber.double(fps, in: SafeNumber.fpsRange) ?? 30.0
         let fallbackF = max(rawWidth, rawHeight, 1.0)
         var lastFrame = 0
         var out: [UprightEye] = []
@@ -490,7 +493,8 @@ enum ParcelExporter {
             let rawDt = sample.tHost - t0
             guard rawDt.isFinite, rawDt < 1e7 else { continue }
             let dt = max(0.0, rawDt)
-            let frame = Int((dt * safeFPS).rounded()) + 1
+            guard let offset = SafeNumber.int(dt * safeFPS, in: SafeNumber.countRange) else { continue }
+            let frame = offset + 1
             guard frame > lastFrame else { continue }
             lastFrame = frame
 
@@ -590,7 +594,7 @@ enum ParcelExporter {
         let side = (normTurn % 180) != 0
         let w = max(1.0, side ? rawHeight : rawWidth)
         let h = max(1.0, side ? rawWidth : rawHeight)
-        let safeFPS = (fps.isFinite && fps > 0) ? fps : 30.0
+        let safeFPS = SafeNumber.double(fps, in: SafeNumber.fpsRange) ?? 30.0
         let fpsStr = formatFPS(safeFPS)
         let endFrame = max(1, lastFrame, eyes.last?.frame ?? 1)
 
@@ -755,9 +759,9 @@ enum ParcelExporter {
     ) -> Data {
         let normTurn = normalizeTurn(turn)
         let side = (normTurn % 180) != 0
-        let w = max(1.0, side ? rawHeight : rawWidth)
-        let h = max(1.0, side ? rawWidth : rawHeight)
-        let safeFPS = (fps.isFinite && fps > 0) ? fps : 30.0
+        let w = SafeNumber.double(side ? rawHeight : rawWidth, in: 1...65_536) ?? 1
+        let h = SafeNumber.double(side ? rawWidth : rawHeight, in: 1...65_536) ?? 1
+        let safeFPS = SafeNumber.double(fps, in: SafeNumber.fpsRange) ?? 30.0
         let n = Double(max(1, eyes.count))
 
         let mx = eyes.isEmpty ? w * 0.5 : eyes.reduce(0.0) { $0 + $1.cx } / n
@@ -1155,8 +1159,10 @@ enum ParcelExporter {
         includeLocation: Bool
     ) -> [String: Any] {
         let side = (turn % 180) != 0
-        let w = Int((side ? rawHeight : rawWidth).rounded())
-        let h = Int((side ? rawWidth : rawHeight).rounded())
+        let rawW = SafeNumber.int(rawWidth, in: SafeNumber.pixelRange) ?? 0
+        let rawH = SafeNumber.int(rawHeight, in: SafeNumber.pixelRange) ?? 0
+        let (w, h) = side ? (rawH, rawW) : (rawW, rawH)
+        let fps = SafeNumber.double(fps, in: SafeNumber.fpsRange) ?? 30
         let (fpsNum, fpsBase) = blenderFrameRate(for: fps)
 
         let frames: [[String: Any]] = eyes.map { e in
@@ -1212,8 +1218,8 @@ enum ParcelExporter {
             "fps": fps,
             "fps_num": fpsNum,
             "fps_base": fpsBase,
-            "raw_width": Int(rawWidth.rounded()),
-            "raw_height": Int(rawHeight.rounded()),
+            "raw_width": rawW,
+            "raw_height": rawH,
             "width": w,
             "height": h,
             "rotation_deg": turn,
@@ -1331,6 +1337,7 @@ enum ParcelExporter {
     }
 
     static func formatFPS(_ fps: Double) -> String {
+        let fps = SafeNumber.double(fps, in: SafeNumber.fpsRange) ?? 30
         let rounded = fps.rounded()
         if abs(fps - rounded) < 1e-4 {
             return String(Int(rounded))

@@ -203,7 +203,7 @@ final class JudgeEngine: @unchecked Sendable {
         return Verdict(
             grade: grade,
             why: dict["why"] as? String,
-            atSeconds: (dict["at_seconds"] as? NSNumber)?.doubleValue,
+            atSeconds: (dict["at_seconds"] as? NSNumber).flatMap { SafeNumber.double($0.doubleValue, in: SafeNumber.secondsRange) },
             smearUsual: (dict["smear_usual"] as? NSNumber)?.doubleValue ?? 0,
             smearWorst: (dict["smear_worst"] as? NSNumber)?.doubleValue ?? 0,
             darkShare: (dict["dark_share"] as? NSNumber)?.doubleValue ?? 0,
@@ -244,6 +244,7 @@ enum HealthEvaluator {
         var finalizeFailed: Bool = false
         var mainWrittenFrames: Int? = nil
         var writeErrors: [String] = []
+        var missingDepthStreams: [String] = []
     }
 
     static let cleanSummary = "Good take. No problems found."
@@ -251,6 +252,16 @@ enum HealthEvaluator {
     static let minDepthCoverageTakeSeconds: Double = 3.0
     /// Minimum leading, interior, or trailing depth gap (in seconds) that raises a `depth_gap` warning.
     static let depthGapWarnSeconds: Double = 1.5
+
+    /// Depth lands on every nth video frame. Allow for rounding near an integer ratio.
+    static func configuredDepthFPS(videoDuration: Double, depthDuration: Double) -> Double {
+        guard depthDuration.isFinite, depthDuration > 0 else { return 0 }
+        let cap = 1 / depthDuration
+        guard videoDuration.isFinite, videoDuration > 0 else { return cap }
+        let video = 1 / videoDuration
+        if video <= cap { return video }
+        return video / ceil(video / cap - 0.01)
+    }
 
     /// Older recordings store the previous clean sentence, so it is translated when they are read.
     static func plainSummary(_ stored: String) -> String {
@@ -272,12 +283,13 @@ enum HealthEvaluator {
         }
     }
 
-    /// Detects silent leading, interior, or trailing dropouts on non-CFR depth streams (where
-    /// AVFoundation may emit no `didDrop` callbacks and `DropTracker` skips `pts_gap`).
-    private static func depthGapIssues(streamStats: [StreamDropStats], mainStream: String?) -> [HealthIssue] {
-        let byName = Dictionary(streamStats.map { ($0.stream, $0) }, uniquingKeysWith: { _, latest in latest })
+    /// Detects long gaps and scattered missing frames on variable-rate depth streams
+    /// where the camera may emit no drop callbacks and the tracker skips `pts_gap`.
+    private static func depthCoverageIssues(_ input: Input) -> [HealthIssue] {
+        let byName = Dictionary(input.streamStats.map { ($0.stream, $0) }, uniquingKeysWith: { _, latest in latest })
+        let mainStream = input.mainStream
         var out: [HealthIssue] = []
-        for st in streamStats {
+        for st in input.streamStats {
             let ref: StreamDropStats?
             switch st.stream {
             case "face_depth":
@@ -298,13 +310,9 @@ enum HealthEvaluator {
             let refSpan = ref.lastTHost - ref.firstTHost
             guard refSpan >= minDepthCoverageTakeSeconds else { continue }
 
-            let shedSeconds: Double
-            if st.thermalShed > 0 {
-                guard st.nominalFPS.isFinite, st.nominalFPS > 0 else { continue }
-                shedSeconds = Double(st.thermalShed) / st.nominalFPS
-            } else {
-                shedSeconds = 0
-            }
+            // Keep the previous 30 Hz shedding allowance only for gaps when the rate is unknown.
+            let hasDepthRate = st.nominalFPS.isFinite && st.nominalFPS > 0
+            let shedSeconds = Double(max(0, st.thermalShed)) / (hasDepthRate ? st.nominalFPS : 30)
 
             if st.writtenFrames == 0 {
                 // Only `face_depth` is guaranteed to have a live depth connection when registered;
@@ -326,7 +334,33 @@ enum HealthEvaluator {
             let trailGap = max(0, ref.lastTHost - st.lastTHost)
             let interiorGap = (st.writtenFrames > 1 && st.maxDtMs.isFinite) ? max(0, st.maxDtMs / 1000.0) : 0
             let worstGap = max(leadGap, interiorGap, trailGap)
-            guard worstGap >= depthGapWarnSeconds + shedSeconds else { continue }
+            if worstGap < depthGapWarnSeconds + shedSeconds {
+                // The gap check can borrow another camera's timeline. Cadence needs the paired camera.
+                guard st.stream != "face_depth" || ref.stream == "face",
+                      !input.missingDepthStreams.contains(st.stream),
+                      refSpan.isFinite, hasDepthRate else { continue }
+                // Live tracking and scans sample every second successfully written video frame.
+                var expected = st.nominalFPS * refSpan
+                if ref.nominalFPS.isFinite, ref.nominalFPS > 0 {
+                    let depthPerFrame = min(1, st.nominalFPS / ref.nominalFPS)
+                    expected = min(expected, Double(ref.writtenFrames - 1) * depthPerFrame)
+                }
+                // droppedFrames already includes thermal shedding.
+                let accounted = Double(st.writtenFrames) + Double(st.droppedFrames)
+                guard accounted < 0.95 * expected, expected - accounted >= 5 else { continue }
+                out.append(HealthIssue(
+                    code: "depth_slow",
+                    severity: .warn,
+                    title: "\(streamName(st.stream)) ran slower than expected",
+                    detail: String(
+                        format: "%ld frames at %.1f Hz over %.1f s of video. Expected about %.0f frames at %.1f Hz.",
+                        st.writtenFrames, Double(st.writtenFrames) / refSpan, refSpan, expected, expected / refSpan
+                    ),
+                    stream: st.stream,
+                    atSeconds: nil
+                ))
+                continue
+            }
 
             var parts: [String] = []
             if leadGap >= depthGapWarnSeconds {
@@ -342,7 +376,7 @@ enum HealthEvaluator {
             if leadGap >= depthGapWarnSeconds {
                 atSeconds = 0
             } else if trailGap >= depthGapWarnSeconds, interiorGap < depthGapWarnSeconds {
-                atSeconds = max(0, st.lastTHost - ref.firstTHost)
+                atSeconds = SafeNumber.double(max(0, st.lastTHost - ref.firstTHost), in: SafeNumber.secondsRange)
             } else {
                 atSeconds = nil
             }
@@ -364,9 +398,11 @@ enum HealthEvaluator {
         var totalThermalShed = 0
 
         for st in input.streamStats {
-            let nonThermal = max(0, st.droppedFrames - st.thermalShed)
-            totalDrops += nonThermal
-            totalThermalShed += st.thermalShed
+            let dropped = SafeNumber.int(st.droppedFrames, in: SafeNumber.countRange) ?? 0
+            let shed = SafeNumber.int(st.thermalShed, in: SafeNumber.countRange) ?? 0
+            let nonThermal = max(0, SafeNumber.subtract(dropped, shed))
+            totalDrops = SafeNumber.add(totalDrops, nonThermal)
+            totalThermalShed = SafeNumber.add(totalThermalShed, shed)
             if nonThermal > 0 {
                 let isMain = st.stream == input.mainStream
                 issues.append(HealthIssue(
@@ -378,12 +414,12 @@ enum HealthEvaluator {
                     atSeconds: nil
                 ))
             }
-            if st.thermalShed > 0 {
+            if shed > 0 {
                 issues.append(HealthIssue(
                     code: "thermal_shed",
                     severity: .warn,
                     title: "\(streamName(st.stream)) paused to keep the iPhone cool",
-                    detail: "\(st.thermalShed) frames shed to protect the main camera from overheating.",
+                    detail: "\(shed) frames shed to protect the main camera from overheating.",
                     stream: st.stream,
                     atSeconds: nil
                 ))
@@ -402,7 +438,18 @@ enum HealthEvaluator {
             ))
         }
 
-        issues.append(contentsOf: depthGapIssues(streamStats: input.streamStats, mainStream: input.mainStream))
+        issues.append(contentsOf: depthCoverageIssues(input))
+
+        for stream in input.missingDepthStreams {
+            issues.append(HealthIssue(
+                code: "depth_step_down",
+                severity: .warn,
+                title: "\(streamName(stream)) was on but not recorded",
+                detail: "The camera opened without this depth stream.",
+                stream: stream,
+                atSeconds: nil
+            ))
+        }
 
         if input.audioExpected, let peak = input.audioPeakLinear, peak.isFinite, peak < 0.002 {
             issues.append(HealthIssue(
@@ -661,6 +708,10 @@ final class CoachEngine: @unchecked Sendable {
     func update(signal raw: Signal?, at t: Double) -> CoachHint? {
         let incoming = raw.flatMap { isLearned($0) ? nil : $0 }
 
+        // These describe live camera state. Don't hold them on screen after it changes.
+        if let active, active != incoming, active == .thermalWarm || active == .lensSmudged {
+            reset()
+        }
         if let cur = active {
             if incoming == cur {
                 clearedAt = 0
@@ -701,7 +752,7 @@ final class CoachEngine: @unchecked Sendable {
     }
 
     func showWelcomeIfNeeded(at t: Double) -> CoachHint? {
-        guard !isLearned(.pressToFilm) else { return nil }
+        guard active == nil, candidate == nil, !isLearned(.pressToFilm) else { return nil }
         active = .pressToFilm
         shownAt = t
         clearedAt = 0

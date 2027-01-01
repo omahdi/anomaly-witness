@@ -79,6 +79,9 @@ enum GearDiscovery {
     @MainActor
     static func discover(gearPath: String? = nil, probeSession: Bool = true) async -> Gear {
         let requestedPath = gearPath ?? LaunchOptions.current().gearPath
+        #if DEBUG || targetEnvironment(simulator)
+        if requestedPath == "base" { return .simulatorBaseProfile }
+        #endif
         if let requestedPath, !requestedPath.isEmpty {
             if let loaded = await loadAsync(from: requestedPath) {
                 AppLogger.info("gear", "loaded fixture from \(requestedPath) (\(loaded.lenses.count) lenses, \(loaded.live.count) live)")
@@ -159,6 +162,7 @@ enum GearDiscovery {
         case .builtInUltraWideCamera: return "ultra wide"
         case .builtInTelephotoCamera: return "telephoto"
         case .builtInLiDARDepthCamera: return "lidar"
+        case .builtInDualWideCamera: return "dual wide"
         case .builtInTrueDepthCamera: return "truedepth"
         default: return "wide"
         }
@@ -173,17 +177,24 @@ enum GearDiscovery {
     ) -> Gear {
         let model = deviceModel
         let found = AVCaptureDevice.DiscoverySession(
-            deviceTypes: discoveredDeviceTypes,
+            deviceTypes: discoveredDeviceTypes + [.builtInDualWideCamera],
             mediaType: .video,
             position: .unspecified
         )
+        // Keep the virtual device in MultiCam sets, but never offer it as a second wide lens.
+        let supportsStereoDepth = !found.devices.contains { $0.deviceType == .builtInLiDARDepthCamera }
+            && found.devices.contains { device in
+                device.position == .back && device.deviceType == .builtInDualWideCamera
+                    && device.formats.contains { !$0.supportedDepthDataFormats.isEmpty }
+            }
 
         var hasAppleLog = false
         var hasAppleLog2 = false
         var hasVersatileBayer = false
         var hasSmudgeDetection = false
 
-        let lenses: [Gear.Lens] = found.devices.map { device in
+        let lenses: [Gear.Lens] = found.devices.compactMap { device in
+            guard device.deviceType != .builtInDualWideCamera else { return nil }
             let isFront = device.position == .front
             let name = canonicalLensName(for: device.deviceType)
 
@@ -268,7 +279,7 @@ enum GearDiscovery {
                 let maxExp = (maxExpRaw.isFinite && maxExpRaw > 0) ? max(minExp, maxExpRaw) : 0.5
 
                 var lowLightNR = false
-                if #available(iOS 27.0, *) {
+                if #available(iOS 27.0, *), ShippedAPI.lowLightNoiseReduction {
                     lowLightNR = fmt.isLowLightVideoNoiseReductionSupported
                 }
 
@@ -303,7 +314,7 @@ enum GearDiscovery {
             let minFocusMM = max(0, device.minimumFocusDistance)
 
             var defaultAp = Double(device.lensAperture)
-            if #available(iOS 27.0, *) {
+            if #available(iOS 27.0, *), ShippedAPI.lensAperture {
                 let fmtDefault = Double(device.activeFormat.defaultLensAperture)
                 if fmtDefault.isFinite, fmtDefault > 0 { defaultAp = fmtDefault }
             }
@@ -366,6 +377,7 @@ enum GearDiscovery {
             supportsExternalSync: AVExternalSyncDevice.DiscoverySession.isSupported,
             supportsCameraControl: probe.supportsControls,
             supportsSmudgeDetection: hasSmudgeDetection,
+            supportsStereoDepth: supportsStereoDepth,
             isSimulated: false
         )
         AppLogger.info(
@@ -376,7 +388,7 @@ enum GearDiscovery {
     }
 
     private static func apertureStops(for device: AVCaptureDevice) -> [Double] {
-        guard #available(iOS 27.0, *) else { return [] }
+        guard #available(iOS 27.0, *), ShippedAPI.lensAperture else { return [] }
         var stops = Set<Double>()
         for fmt in device.formats where fmt.minLensAperture < fmt.maxLensAperture {
             for s in fmt.recommendedLensApertureStops where s.isFinite && s > 0 {
@@ -778,6 +790,7 @@ enum GearDiscovery {
             supportsExternalSync: (caps["external_sync"] as? Bool) ?? false,
             supportsCameraControl: (caps["camera_control"] as? Bool) ?? false,
             supportsSmudgeDetection: (caps["smudge_detection"] as? Bool) ?? sawSmudge,
+            supportsStereoDepth: !isSim && !hasLidar && (caps["stereo_depth"] as? Bool == true),
             isSimulated: isSim
         )
     }
@@ -874,13 +887,13 @@ enum GearDiscovery {
                 if !f.supportedDepthDataFormats.isEmpty { line += " depth" }
                 if f.isVideoBinned { line += " binned" }
                 if f.isCameraLensSmudgeDetectionSupported { line += " smudge" }
-                if #available(iOS 27.0, *), f.isLowLightVideoNoiseReductionSupported { line += " llnr" }
+                if #available(iOS 27.0, *), ShippedAPI.lowLightNoiseReduction, f.isLowLightVideoNoiseReductionSupported { line += " llnr" }
                 return line
             }
             let minISO = d.formats.map { Double($0.minISO) }.filter { $0.isFinite && $0 > 0 }.min() ?? Double(d.activeFormat.minISO)
             let maxISO = d.formats.map { Double($0.maxISO) }.filter { $0.isFinite && $0 > 0 }.max() ?? Double(d.activeFormat.maxISO)
             var defaultAp = Double(d.lensAperture)
-            if #available(iOS 27.0, *) {
+            if #available(iOS 27.0, *), ShippedAPI.lensAperture {
                 let fd = Double(d.activeFormat.defaultLensAperture)
                 if fd.isFinite, fd > 0 { defaultAp = fd }
             }
@@ -973,6 +986,89 @@ enum GearDiscovery {
             "external_sync": g.supportsExternalSync,
             "camera_control": g.supportsCameraControl,
             "smudge_detection": g.supportsSmudgeDetection,
+            "stereo_depth": g.supportsStereoDepth,
         ]
     }
+}
+
+/// Camera API that `#available` alone cannot vouch for.
+///
+/// Pre-release iOS seeds report the final version number but predate parts of its SDK, and calling a
+/// missing Objective-C selector aborts the app. Low-light noise reduction, aperture controls and
+/// exposure signals first shipped in the iOS 27.0 release. Pro video storage busy reasons arrived in
+/// the third seed and ARKit view rotation in the fourth. Audio zoom is checked from iOS 26.4.
+/// Every flag is computed once and is true on every released iOS that has the API.
+enum ShippedAPI {
+    /// True when instances of `cls` respond to every selector. An empty list is true.
+    static func allRespond(_ cls: AnyClass, _ selectors: [Selector]) -> Bool {
+        selectors.allSatisfy { cls.instancesRespond(to: $0) }
+    }
+
+    static let lowLightNoiseReduction: Bool = {
+        guard #available(iOS 27.0, *) else { return false }
+        return allRespond(AVCaptureDevice.Format.self, [
+            #selector(getter: AVCaptureDevice.Format.isLowLightVideoNoiseReductionSupported),
+        ]) && allRespond(AVCaptureConnection.self, [
+            #selector(getter: AVCaptureConnection.automaticallyEnablesLowLightVideoNoiseReduction),
+            #selector(setter: AVCaptureConnection.automaticallyEnablesLowLightVideoNoiseReduction),
+            #selector(getter: AVCaptureConnection.isLowLightVideoNoiseReductionSupported),
+            #selector(getter: AVCaptureConnection.isLowLightVideoNoiseReductionEnabled),
+            #selector(setter: AVCaptureConnection.isLowLightVideoNoiseReductionEnabled),
+        ])
+    }()
+
+    static let lensAperture: Bool = {
+        guard #available(iOS 27.0, *) else { return false }
+        return allRespond(AVCaptureDevice.Format.self, [
+            #selector(getter: AVCaptureDevice.Format.minLensAperture),
+            #selector(getter: AVCaptureDevice.Format.maxLensAperture),
+            #selector(getter: AVCaptureDevice.Format.defaultLensAperture),
+            #selector(getter: AVCaptureDevice.Format.__recommendedLensApertureStops),
+            #selector(AVCaptureDevice.Format.supportsExposureModeCustom(lensAperture:duration:iso:)),
+        ]) && allRespond(AVCaptureDevice.self, [
+            #selector(AVCaptureDevice.setExposureModeCustom(lensAperture:duration:iso:completionHandler:)),
+            #selector(getter: AVCaptureDevice.automaticallyAdjustsExposureDuration),
+            #selector(getter: AVCaptureDevice.automaticallyAdjustsISO),
+            #selector(getter: AVCaptureDevice.automaticallyAdjustsLensAperture),
+        ])
+    }()
+
+    static let exposureSignals: Bool = {
+        guard #available(iOS 27.0, *) else { return false }
+        return allRespond(AVCaptureDevice.self, [
+            #selector(getter: AVCaptureDevice.supportedExposureSignals),
+            #selector(getter: AVCaptureDevice.activeExposureSignals),
+            #selector(getter: AVCaptureDevice.automaticallyEnablesExposureSignals),
+            #selector(setter: AVCaptureDevice.automaticallyEnablesExposureSignals),
+            #selector(getter: AVCaptureDevice.enabledExposureSignals),
+            #selector(setter: AVCaptureDevice.enabledExposureSignals),
+        ])
+    }()
+
+    static let proVideoStorageBusyReasons: Bool = {
+        guard #available(iOS 27.0, *) else { return false }
+        return allRespond(AVProVideoStorage.self, [
+            #selector(getter: AVProVideoStorage.busyReasons),
+        ])
+    }()
+
+    static let viewRotationAngle: Bool = {
+        guard #available(iOS 27.0, *) else { return false }
+        return allRespond(ARCamera.self, [
+            #selector(ARCamera.viewMatrix(viewRotationAngle:)),
+            #selector(ARCamera.projectionMatrix(viewRotationAngle:viewportSize:zNear:zFar:)),
+            #selector(ARCamera.projectPoint(_:viewRotationAngle:viewportSize:)),
+        ]) && allRespond(ARFrame.self, [
+            #selector(ARFrame.displayTransform(viewRotationAngle:viewportSize:)),
+        ])
+    }()
+
+    static let audioZoom: Bool = {
+        guard #available(iOS 26.4, *) else { return false }
+        return allRespond(AVCaptureDeviceInput.self, [
+            #selector(getter: AVCaptureDeviceInput.isAudioZoomSupported),
+            #selector(getter: AVCaptureDeviceInput.isAudioZoomEnabled),
+            #selector(setter: AVCaptureDeviceInput.isAudioZoomEnabled),
+        ])
+    }()
 }

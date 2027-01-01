@@ -46,15 +46,14 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSCameraUsageDescription: To film your shot, scan rooms, objects, and faces in 3D, and capture lighting probes.
-        NSMicrophoneUsageDescription: To record multi-mic audio, room tone, and acoustic sync for your shot.
-        NSMotionUsageDescription: To log camera motion and barometric height while you film.
-        NSLocationWhenInUseUsageDescription: To put the sun where it really stood and record compass heading.
+        NSMicrophoneUsageDescription: To record sound with your shot, keep it in sync with the picture, and follow your voice in the teleprompter.
+        NSMotionUsageDescription: To record camera movement, air pressure and height while you film.
+        NSLocationWhenInUseUsageDescription: Witness uses your location to work out where the sun was for your shot. It saves your coordinates, altitude and compass heading in the recording.
         NSSpeechRecognitionUsageDescription: To follow your voice through your script on-device.
-        NSPhotoLibraryAddUsageDescription: To save exported videos and plates to Photos.
-        NSLocalNetworkUsageDescription: To offload recordings and load scripts directly with your computer over local Wi-Fi.
+        NSPhotoLibraryAddUsageDescription: To save videos you export, or a copy of each take, to Photos.
+        NSLocalNetworkUsageDescription: To copy recordings to your computer, and load scripts from it, over your Wi-Fi when you start Send to Mac.
         NSBonjourServices:
           - _witness._tcp
-          - _http._tcp
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         CADisableMinimumFrameDurationOnPhone: true

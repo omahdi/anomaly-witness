@@ -1251,7 +1251,7 @@ final class VideoDeveloper: @unchecked Sendable {
     }
 
     static func normalizeRotation(_ degrees: Int) -> Int {
-        let snapped = Int((Double(degrees) / 90.0).rounded()) * 90
+        let snapped = Int((Double(degrees % 360) / 90.0).rounded()) * 90
         return ((snapped % 360) + 360) % 360
     }
 

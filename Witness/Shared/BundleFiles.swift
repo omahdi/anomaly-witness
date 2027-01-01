@@ -30,6 +30,7 @@ struct BundleFileGroup: Identifiable, Equatable, Sendable {
             } else if path.hasPrefix("audio/") {
                 self = .audio
             } else if name.contains("_depth") || models.contains(ext) || path.hasPrefix("scan/face")
+                        || name == "planes.json" || name.hasPrefix("room_disparity")
                         || ["scan/keyframes/", "scan/object/", "scan/roomplan/"].contains(where: path.hasPrefix) {
                 self = .depth3D
             } else if motion.contains(name) || path.hasPrefix("sensors/") || path.hasPrefix("survey/") {

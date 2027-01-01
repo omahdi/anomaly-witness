@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Room Tone & Audio, with microphone settings one tap away.
+/// Sound, with microphone settings one tap away.
 struct AudioSheetView: View {
     let store: WitnessStore
     var router: WitnessRouter? = nil
@@ -27,7 +27,7 @@ struct AudioSheetView: View {
         case .armed, .capturing, .analyzing: return true
         case .idle, .done, .failed: break
         }
-        return store.isRecordingWildTrack || store.roomTone.phase == .countdown || store.roomTone.phase == .recording
+        return store.isRecordingWildTrack
     }
 
     var body: some View {
@@ -35,10 +35,9 @@ struct AudioSheetView: View {
             AudioModeStageView(
                 store: store,
                 router: router,
-                attachTarget: attachTarget,
-                isEmbeddedInSheet: true
+                attachTarget: attachTarget
             )
-            .navigationTitle("Room Tone & Audio")
+            .navigationTitle("Sound")
             .navigationBarTitleDisplayMode(.inline)
             .containerBackground(.clear, for: .navigation)
             .toolbar {

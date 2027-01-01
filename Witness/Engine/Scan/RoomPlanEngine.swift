@@ -24,13 +24,14 @@ final class RoomPlanEngine {
     private var exportTask: Task<Void, Never>?
     private var fallbackTask: Task<Void, Never>?
     private var isARSessionRunning = false
+    private var didRunSession = false
     private var isFinishing = false
     private var isCancelled = false
     private var didStartExport = false
     private var didEmitCompletion = false
     private var generation: UInt64 = 0
 
-    func start(roomPlanDir: URL) {
+    func prepare(roomPlanDir: URL) -> RoomCaptureView? {
         stopCaptureView()
         exportTask?.cancel()
         exportTask = nil
@@ -40,6 +41,7 @@ final class RoomPlanEngine {
         generation &+= 1
         let gen = generation
         self.roomPlanDir = roomPlanDir
+        self.didRunSession = false
         self.isFinishing = false
         self.isCancelled = false
         self.didStartExport = false
@@ -51,7 +53,7 @@ final class RoomPlanEngine {
                 errorMessage: "RoomPlan requires an iPhone with LiDAR."
             )
             emitSnapshot()
-            return
+            return nil
         }
 
         do {
@@ -59,7 +61,7 @@ final class RoomPlanEngine {
         } catch {
             snapshot = RoomPlanSnapshot(stage: .failed, errorMessage: error.localizedDescription)
             emitSnapshot()
-            return
+            return nil
         }
 
         let captureView = RoomCaptureView(frame: .zero)
@@ -70,10 +72,17 @@ final class RoomPlanEngine {
 
         self.proxy = delegateProxy
         self.view = captureView
+        return captureView
+    }
+
+    func run() {
+        guard let captureView = view, let roomPlanDir, !isCancelled, !isARSessionRunning,
+              !isFinishing, !didStartExport, !didEmitCompletion else { return }
 
         var config = RoomCaptureSession.Configuration()
         config.isCoachingEnabled = true
         isARSessionRunning = true
+        didRunSession = true
         captureView.captureSession.run(configuration: config)
 
         snapshot = RoomPlanSnapshot(stage: .scanning)
@@ -433,11 +442,13 @@ final class RoomPlanEngine {
             v.delegate = nil
             if let s = v.captureSession {
                 s.delegate = nil
-                let wasStarting = isARSessionRunning && s.arSession.currentFrame == nil
-                isARSessionRunning = false
-                ARKitHandoffGate.beginPause(wasStarting: wasStarting)
-                s.stop(pauseARSession: true)
-                s.arSession.pause()
+                if didRunSession {
+                    let wasStarting = isARSessionRunning && s.arSession.currentFrame == nil
+                    isARSessionRunning = false
+                    ARKitHandoffGate.beginPause(wasStarting: wasStarting)
+                    s.stop(pauseARSession: true)
+                    s.arSession.pause()
+                }
             }
             v.removeFromSuperview()
         }

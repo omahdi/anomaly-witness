@@ -1,6 +1,6 @@
 # Witness
 
-A VFX and CGI camera app for iPhone Pro with LiDAR.
+A VFX and CGI camera app for iPhone.
 
 Witness records video along with lens values for every frame, depth, camera path, lighting and sound. Each recording is an open `.witness` folder.
 
@@ -9,17 +9,18 @@ Witness records video along with lens values for every frame, depth, camera path
 ## Features
 
 - **Camera:** HEVC and ProRes in Apple Log 2, Apple Log, HLG BT.2020 or Rec.709. Dual mode records the front and rear cameras at once. Intrinsics, exposure, ISO, lens position and white balance are logged for every frame, and dropped frames are listed with a reason.
-- **Depth and 3D:** LiDAR depth and room mesh, live ARKit camera tracking, RoomPlan, Object Capture, and TrueDepth face scans with 52 blendshapes.
+- **Projects:** Every recording goes into a project. An optional checklist suggests what else the shot could use (lighting, a 3D scan, a clean plate, markers, lens calibration), each with a short animated explainer, and the whole project exports as one archive.
+- **Depth and 3D:** LiDAR depth and room mesh, live ARKit camera tracking with its feature points and planes, RoomPlan, Object Capture, and TrueDepth face scans with 52 blendshapes. A 3D scan also captures the room's light. Phones with two rear cameras and no LiDAR can record relative stereo disparity (experimental, off by default).
 - **Sensors:** 100 Hz attitude, gyroscope, accelerometer, magnetometer, barometric height, compass heading and sun position.
-- **Sound:** First-order ambisonics on supported iPhones, 48 kHz 24-bit stems, room tone, wild tracks and impulse responses.
+- **Sound:** First-order ambisonics on supported iPhones, 48 kHz 24-bit stems, wild tracks and impulse responses.
 - **Light and plates:** Guided 14-position bracketed HDRI to OpenEXR and Radiance HDR, clean plates, chart and ball stills, and a flicker analyzer.
-- **Set tools:** Timecode slate with an audio sync tone, on-screen tracking markers, AR ruler, lens calibration, A-Cam report, voice-following teleprompter and practical light.
-- **Monitoring:** Metal histogram, waveform and RGB parade, false color, zebras, focus peaking and `.cube` LUTs.
+- **Set tools:** Timecode slate with an audio sync tone, on-screen tracking markers, AR ruler, Previz markers that stay pinned in the room and are saved with the take, lens calibration, A-Cam report, voice-following teleprompter and practical light.
+- **Monitoring:** Metal histogram, waveform and RGB parade, false color, zebras, focus peaking, eight built-in looks and your own `.cube` LUTs. Looks change the monitor only; the recording stays clean.
 - **Files:** Record to a USB-C drive, browse bundle files in-app, or send to a Mac over local Wi-Fi (PIN-protected by default). Export raw ZIP64 archives, packs for Blender, After Effects, Premiere Pro, DaVinci Resolve, Final Cut Pro, Houdini, OpenUSD and Nuke, 2D floor plans (PDF/SVG), VFX set reports (PDF/CSV), Live Link Face CSV, USDZ, GLB, PLY, OBJ, COLMAP/3DGS, OpenEXR, Radiance HDR and audio.
 
 ## Requirements
 
-- iPhone Pro with LiDAR and iOS 26 or later. LiDAR, Room and Object scans need LiDAR, Face scans need a TrueDepth camera, and Dual needs multi-camera support.
+- iPhone running iOS 26 or later. Rear LiDAR depth and Room, Object and Mesh scans need a LiDAR scanner, Face scans need a TrueDepth camera, and dual-camera recording needs multi-camera support.
 - Xcode 27 or later to build.
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen), only if you change `project.yml`.
 
@@ -59,7 +60,7 @@ A recording holds only the parts you captured:
 ├── lenses.json             intrinsics and distortion
 ├── take/                   video, per-frame data, depth and drops
 ├── scan/                   mesh, depth, camera path, room, object and face
-├── audio/                  stems, ambisonics, room tone and impulse responses
+├── audio/                  stems, ambisonics, wild tracks and impulse responses
 ├── hdri/                   env.exr and env.hdr
 ├── plates/                 clean plates and chart stills
 ├── slate/
@@ -72,7 +73,7 @@ To load saved teleprompter scripts locally (file drop, Send to Mac HTTP API, `wi
 
 ## Privacy
 
-Witness has no accounts, analytics or third-party SDKs, and recordings stay on your device or a drive you choose until you share them. If you choose to use Send Feedback, your message, any contact details you add and, unless you turn it off, basic app and device info go to `witness.vogel.dev`. The only other internet connections are an optional clock check with `time.apple.com` and an optional iOS download of Apple's on-device speech language if you tap Download in the teleprompter. Recordings can contain faces, rooms and location, so check them before attaching one to an issue. Read [PRIVACY.md](PRIVACY.md).
+Witness has no accounts, analytics or third-party SDKs, and the app sends nothing to its developer. Recordings stay on your device or a drive you choose until you share them. The only internet connections are an optional clock check with `time.apple.com` and an optional iOS download of Apple's on-device speech language if you tap Download in the teleprompter. Recordings can contain faces, rooms and location, so check them before attaching one to an issue. Read [PRIVACY.md](PRIVACY.md).
 
 ## Support
 

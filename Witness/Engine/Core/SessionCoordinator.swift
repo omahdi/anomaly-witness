@@ -258,6 +258,8 @@ enum ARKitHandoffGate {
     }
 }
 
+struct SessionSupersededError: Error, Sendable {}
+
 /// Serialized async state machine enforcing strict `SessionOwner` exclusivity.
 /// Coalesces rapid transition requests to the latest target using a monotonic generation counter,
 /// cancels superseded in-flight starts, and always awaits full teardown of the active owner before
@@ -267,6 +269,7 @@ actor SessionCoordinator {
 
     struct Request: Sendable {
         let generation: UInt64
+        let requestSeq: UInt64?
         let target: SessionOwner
         let forceRestart: Bool
         let keepExistingIfARWorld: Bool
@@ -291,32 +294,36 @@ actor SessionCoordinator {
     private var pending: Request?
     private var isDraining = false
     private var didEmitCurrentOwner = true
-    private var lastSettleError: String?
+    private var lastSettleError: SessionProblem?
+    // The backend can queue a newer request before this actor sees it. Stamp even teardown
+    // notifications with the request being drained, before its start closure has run.
+    private var activeRequestSeq: UInt64 = 0
     private var stageToken: UInt64 = 0
     private var activeStage: (label: String, isTeardown: Bool, stalled: Bool)?
     private let slowWarningSeconds: Double
     private let watchdogTimeoutSeconds: Double
     private var waiters: [UInt64: [Waiter]] = [:]
-    private var onStateChange: (@Sendable (SessionOwner, Bool, String?) -> Void)?
+    typealias StateChange = @Sendable (SessionOwner, Bool, SessionProblem?, UInt64) -> Void
+    private var onStateChange: StateChange?
 
     init(
         slowWarningSeconds: Double = 2.5,
         watchdogTimeoutSeconds: Double = defaultWatchdogTimeoutSeconds,
-        onStateChange: (@Sendable (SessionOwner, Bool, String?) -> Void)? = nil
+        onStateChange: StateChange? = nil
     ) {
         self.slowWarningSeconds = max(0.1, slowWarningSeconds)
         self.watchdogTimeoutSeconds = max(self.slowWarningSeconds + 0.1, watchdogTimeoutSeconds)
         self.onStateChange = onStateChange
     }
 
-    func setStateChangeHandler(_ handler: (@Sendable (SessionOwner, Bool, String?) -> Void)?) {
+    func setStateChangeHandler(_ handler: StateChange?) {
         self.onStateChange = handler
         if let handler, !didEmitCurrentOwner, !isDraining {
             didEmitCurrentOwner = true
             if case .none = currentOwner {
-                handler(.none, false, lastSettleError)
+                handler(.none, false, lastSettleError, activeRequestSeq)
             } else {
-                handler(currentOwner, true, lastSettleError)
+                handler(currentOwner, true, lastSettleError, activeRequestSeq)
             }
         }
     }
@@ -332,11 +339,11 @@ actor SessionCoordinator {
         return (activeStage.label, activeStage.isTeardown)
     }
 
-    private func emitState(_ owner: SessionOwner, ready: Bool, error: String?) {
+    private func emitState(_ owner: SessionOwner, ready: Bool, error: SessionProblem?) {
         lastSettleError = error
         if let onStateChange {
             didEmitCurrentOwner = true
-            onStateChange(owner, ready, error)
+            onStateChange(owner, ready, error, activeRequestSeq)
         } else {
             didEmitCurrentOwner = false
         }
@@ -344,6 +351,7 @@ actor SessionCoordinator {
 
     private func submit(
         to target: SessionOwner,
+        requestSeq: UInt64? = nil,
         forceRestart: Bool,
         keepExistingIfARWorld: Bool,
         allowInPlaceReconfigure: Bool,
@@ -372,6 +380,7 @@ actor SessionCoordinator {
         let canKeep = !effectiveForce && !activeNeedsRestart
         pending = Request(
             generation: gen,
+            requestSeq: requestSeq,
             target: target,
             forceRestart: effectiveForce,
             keepExistingIfARWorld: keepExistingIfARWorld && canKeep,
@@ -453,6 +462,7 @@ actor SessionCoordinator {
     @discardableResult
     func enqueue(
         to target: SessionOwner,
+        requestSeq: UInt64? = nil,
         forceRestart: Bool = false,
         keepExistingIfARWorld: Bool = false,
         allowInPlaceReconfigure: Bool = false,
@@ -461,6 +471,7 @@ actor SessionCoordinator {
     ) -> UInt64 {
         submit(
             to: target,
+            requestSeq: requestSeq,
             forceRestart: forceRestart,
             keepExistingIfARWorld: keepExistingIfARWorld,
             allowInPlaceReconfigure: allowInPlaceReconfigure,
@@ -545,20 +556,19 @@ actor SessionCoordinator {
         seconds: Double
     ) {
         guard stageToken == token, var cur = activeStage else { return }
-        cur.stalled = true
-        activeStage = cur
+        // A superseding request still has to wait for this stage to release the camera.
+        // Unblock old waiters without reporting the outgoing owner's timeout.
+        defer { resumeWaiters(upTo: gen, owner: currentOwner, advanceSettled: false) }
+        if !isTeardown { inFlightStartTask?.cancel() }
         AppLogger.error("session", "WATCHDOG: stuck \(String(format: "%.1f", seconds))s in \(stage)")
         AppLogger.shared.flushAsync()
-        if !isTeardown {
-            // Ask a stuck start to abort between steps/fallbacks; do NOT spawn a conflicting session.
-            inFlightStartTask?.cancel()
-        }
+        guard gen == generation else { return }
+        cur.stalled = true
+        activeStage = cur
         let message = isTeardown
             ? "Camera is slow to release (\(shortLabel))."
-            : "Camera is taking too long to start (\(shortLabel))."
-        emitState(currentOwner, ready: false, error: message)
-        // Unblock awaiting callers (e.g. background stop or capture start) without claiming readiness.
-        resumeWaiters(upTo: gen, owner: currentOwner, advanceSettled: false)
+            : "Camera timed out starting \(shortLabel)."
+        emitState(currentOwner, ready: false, error: SessionProblem(.timedOut, detail: message))
     }
 
     private func runWatchedTeardown(
@@ -581,6 +591,7 @@ actor SessionCoordinator {
     private func drainLoop() async {
         while let req = pending {
             pending = nil
+            if let seq = req.requestSeq { activeRequestSeq = seq }
 
             let mustRestart = req.forceRestart || (activeNeedsRestart && req.target == currentOwner)
             let hasValidActive = (currentOwner == .none) || (activeTeardown != nil)
@@ -712,21 +723,26 @@ actor SessionCoordinator {
                 activeTeardown = nil
                 activeOwnerLabel = SessionOwner.none.label
                 currentOwner = .none
-                let isCancel = (error is CancellationError) || (pending != nil || req.generation != generation)
-                let msg = (error is CancellationError && wasStalled)
+                let isCancel = error is CancellationError || error is SessionSupersededError
+                let superseded = pending != nil || req.generation != generation
+                let msg = wasStalled
                     ? "Camera timed out starting \(req.target.label)."
                     : error.localizedDescription
-                if isCancel && !wasStalled {
+                if superseded || (isCancel && !wasStalled) {
                     AppLogger.debug("session", "start cancelled/superseded \(req.target.label) after \(ms) ms (gen \(req.generation)): \(msg)")
                 } else {
                     AppLogger.error("session", "failed to start \(req.target.label) after \(ms) ms (gen \(req.generation)): \(msg)")
                 }
-                if pending == nil {
-                    let reportedError: String? = (error is CancellationError && !wasStalled) ? nil : msg
+                if !superseded {
+                    let reportedError = wasStalled ? SessionProblem(.timedOut, detail: msg)
+                        : (isCancel ? nil : SessionProblem(.startFailed, detail: msg))
                     emitState(.none, ready: false, error: reportedError)
-                    let surfaced: Error = (error is CancellationError && wasStalled)
-                        ? NSError(domain: "anomaly.witness.session", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
-                        : error
+                    let surfaced: Error
+                    if wasStalled {
+                        surfaced = NSError(domain: "anomaly.witness.session", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
+                    } else {
+                        surfaced = isCancel ? CancellationError() : error
+                    }
                     req.onComplete?(.failure(surfaced))
                     resumeWaiters(upTo: req.generation, owner: .none)
                 }

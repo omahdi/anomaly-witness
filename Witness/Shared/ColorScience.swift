@@ -457,7 +457,7 @@ struct CubeLUT: Equatable, Sendable {
             case .missingSize: "Missing LUT_3D_SIZE or LUT_1D_SIZE header."
             case .invalidSize(let n): "Unsupported LUT size \(n) (expected 2–65 for 3D, 2–4096 for 1D)."
             case .invalidDomain: "DOMAIN_MIN must be strictly less than DOMAIN_MAX."
-            case .malformedLine(let line, let text): "Malformed LUT line \(line): \(text)"
+            case .malformedLine(let line, let text): "Malformed LUT line \(line): \(text.prefix(120))"
             case .wrongEntryCount(let e, let a): "Expected \(e) RGB entries, found \(a)."
             case .nonFiniteValue(let line): "Non-finite number on line \(line)."
             }
@@ -491,88 +491,130 @@ struct CubeLUT: Equatable, Sendable {
         return out
     }
 
-    static func parse(data: Data, fallbackTitle: String = "Custom LUT") throws -> CubeLUT {
+    static func decodeText(_ data: Data) throws -> String {
         guard let text = String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .windowsCP1252)
             ?? String(data: data, encoding: .isoLatin1) else {
             throw ParseError.invalidEncoding
         }
-        return try parse(string: text, fallbackTitle: fallbackTitle)
+        return text
+    }
+
+    static func parse(data: Data, fallbackTitle: String = "Custom LUT") throws -> CubeLUT {
+        try parse(string: decodeText(data), fallbackTitle: fallbackTitle)
+    }
+
+    static func excerpt(_ text: Substring) -> String {
+        // Even one character can contain an unbounded run of combining marks.
+        String(text.prefix(120).unicodeScalars.prefix(512))
     }
 
     static func parse(string: String, fallbackTitle: String = "Custom LUT") throws -> CubeLUT {
-        var title = fallbackTitle
+        var title = excerpt(fallbackTitle[...])
         var kind: Kind?
         var size = 0
         var dMin = SIMD3<Float>(0, 0, 0)
         var dMax = SIMD3<Float>(1, 1, 1)
         var values: [Float] = []
 
-        // Strip optional UTF-8 BOM
-        let cleaned = string.hasPrefix("\u{FEFF}") ? String(string.dropFirst()) : string
-        let lines = cleaned.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        // Until a size header arrives, no supported LUT can hold more than 65³ entries.
+        var expected = 65 * 65 * 65
+        var cursor = string.startIndex
+        if string.hasPrefix("\u{FEFF}") { string.formIndex(after: &cursor) }
+        let spaces = CharacterSet.whitespaces
+        let scalars = string.unicodeScalars
+        var lineNo = 0
+        while cursor < string.endIndex {
+            lineNo += 1
+            if string[cursor].isNewline {
+                string.formIndex(after: &cursor)
+                continue
+            }
+            while cursor < string.endIndex, spaces.contains(scalars[cursor]) {
+                scalars.formIndex(after: &cursor)
+            }
 
-        for (idx, rawSub) in lines.enumerated() {
-            let lineNo = idx + 1
-            // Strip inline comments outside quotes for non-TITLE lines
-            let trimmed = rawSub.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            // Keep comments and titles out of the data limit. Never copy a whole long line.
+            let start = cursor
+            let isTitle = string[start...].hasPrefix("TITLE")
+            let limit = string.utf8.index(start, offsetBy: 64 * 1024, limitedBy: string.endIndex) ?? string.endIndex
+            while cursor < string.endIndex {
+                let c = string[cursor]
+                if c.isNewline || (!isTitle && c == "#") { break }
+                string.formIndex(after: &cursor)
+                if !isTitle && cursor > limit {
+                    throw ParseError.malformedLine(lineNo, "Line exceeds 64 KiB.")
+                }
+            }
+            let line = string[start..<cursor]
+            if cursor < string.endIndex, string[cursor] == "#" {
+                cursor = string[cursor...].firstIndex(where: \.isNewline) ?? string.endIndex
+            }
+            if cursor < string.endIndex { string.formIndex(after: &cursor) }
+            if line.isEmpty { continue }
 
-            if trimmed.hasPrefix("TITLE") {
-                let rest = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if isTitle {
+                var content = line.dropFirst(5).unicodeScalars.drop(while: spaces.contains)
+                while let last = content.last, spaces.contains(last) { content.removeLast() }
+                let rest = string[content.startIndex..<content.endIndex]
                 if rest.hasPrefix("\""), let end = rest.dropFirst().firstIndex(of: "\"") {
-                    title = String(rest[rest.index(after: rest.startIndex)..<end])
+                    title = excerpt(rest.dropFirst()[..<end])
                 } else if !rest.isEmpty {
-                    title = rest
+                    title = excerpt(rest)
                 }
                 continue
             }
 
-            let noComment = trimmed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0]
-                .trimmingCharacters(in: .whitespaces)
+            let noComment = line.trimmingCharacters(in: .whitespaces)
             if noComment.isEmpty { continue }
             let parts = noComment.split(whereSeparator: { $0 == " " || $0 == "\t" })
             guard let head = parts.first else { continue }
+            func malformedLine() -> ParseError {
+                .malformedLine(lineNo, excerpt(noComment[...]))
+            }
 
             switch head {
-            case "LUT_3D_SIZE":
-                guard parts.count == 2, let n = Int(parts[1]), (2...65).contains(n) else {
+            case "LUT_3D_SIZE", "LUT_1D_SIZE":
+                let is3D = head == "LUT_3D_SIZE"
+                let sizes = is3D ? 2...65 : 2...4096
+                guard parts.count == 2, let n = Int(parts[1]), sizes.contains(n) else {
                     throw ParseError.invalidSize(parts.count == 2 ? (Int(parts[1]) ?? -1) : -1)
                 }
-                kind = .threeD
+                kind = is3D ? .threeD : .oneD
                 size = n
-                values.reserveCapacity(n * n * n * 3)
-            case "LUT_1D_SIZE":
-                guard parts.count == 2, let n = Int(parts[1]), (2...4096).contains(n) else {
-                    throw ParseError.invalidSize(parts.count == 2 ? (Int(parts[1]) ?? -1) : -1)
+                expected = is3D ? n * n * n : n
+                guard values.count <= expected * 3 else {
+                    throw ParseError.wrongEntryCount(expected: expected, actual: values.count / 3)
                 }
-                kind = .oneD
-                size = n
-                values.reserveCapacity(n * 3)
+                values.reserveCapacity(expected * 3)
             case "DOMAIN_MIN":
                 guard parts.count == 4, let r = Float(parts[1]), let g = Float(parts[2]), let b = Float(parts[3]),
                       r.isFinite, g.isFinite, b.isFinite else {
-                    throw ParseError.malformedLine(lineNo, noComment)
+                    throw malformedLine()
                 }
                 dMin = SIMD3<Float>(r, g, b)
             case "DOMAIN_MAX":
                 guard parts.count == 4, let r = Float(parts[1]), let g = Float(parts[2]), let b = Float(parts[3]),
                       r.isFinite, g.isFinite, b.isFinite else {
-                    throw ParseError.malformedLine(lineNo, noComment)
+                    throw malformedLine()
                 }
                 dMax = SIMD3<Float>(r, g, b)
             case "LUT_1D_INPUT_RANGE", "LUT_3D_INPUT_RANGE":
                 guard parts.count == 3, let lo = Float(parts[1]), let hi = Float(parts[2]), lo.isFinite, hi.isFinite else {
-                    throw ParseError.malformedLine(lineNo, noComment)
+                    throw malformedLine()
                 }
                 dMin = SIMD3<Float>(repeating: lo)
                 dMax = SIMD3<Float>(repeating: hi)
             default:
                 guard parts.count == 3, let r = Float(parts[0]), let g = Float(parts[1]), let b = Float(parts[2]) else {
-                    throw ParseError.malformedLine(lineNo, noComment)
+                    throw malformedLine()
                 }
                 guard r.isFinite, g.isFinite, b.isFinite else {
                     throw ParseError.nonFiniteValue(lineNo)
+                }
+                if values.count >= expected * 3 {
+                    guard kind != nil else { throw ParseError.missingSize }
+                    throw ParseError.wrongEntryCount(expected: expected, actual: values.count / 3 + 1)
                 }
                 values.append(r); values.append(g); values.append(b)
             }
@@ -580,7 +622,6 @@ struct CubeLUT: Equatable, Sendable {
 
         guard let resolvedKind = kind else { throw ParseError.missingSize }
         guard dMin.x < dMax.x, dMin.y < dMax.y, dMin.z < dMax.z else { throw ParseError.invalidDomain }
-        let expected = resolvedKind == .threeD ? size * size * size : size
         let actual = values.count / 3
         guard actual == expected else { throw ParseError.wrongEntryCount(expected: expected, actual: actual) }
         return CubeLUT(title: title, kind: resolvedKind, size: size, domainMin: dMin, domainMax: dMax, rgb: values)

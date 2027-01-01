@@ -1,5 +1,21 @@
 import Foundation
 
+/// Keep the two opt-in stereo flags plain JSON booleans, including in older Codable snapshots.
+@propertyWrapper
+struct StereoDepthFlag: Codable, Equatable, Sendable {
+    var wrappedValue: Bool
+
+    init(wrappedValue: Bool) { self.wrappedValue = wrappedValue }
+    init(from decoder: Decoder) throws { wrappedValue = try Bool(from: decoder) }
+    func encode(to encoder: Encoder) throws { try wrappedValue.encode(to: encoder) }
+}
+
+extension KeyedDecodingContainer {
+    func decode(_ type: StereoDepthFlag.Type, forKey key: Key) throws -> StereoDepthFlag {
+        try decodeIfPresent(type, forKey: key) ?? StereoDepthFlag(wrappedValue: false)
+    }
+}
+
 /// Discovered hardware capabilities of the current device (or `simulatorProfile` in Simulator).
 struct Gear: Codable, Equatable, Sendable {
     struct Format: Codable, Hashable, Sendable {
@@ -55,6 +71,7 @@ struct Gear: Codable, Equatable, Sendable {
     var supportsExternalSync: Bool = false
     var supportsCameraControl: Bool = false
     var supportsSmudgeDetection: Bool = false
+    @StereoDepthFlag var supportsStereoDepth: Bool = false
     var isSimulated: Bool = false
 
     static let rates: [Double] = [24.0, 25, 30, 48, 50, 60, 100, 120, 240]
@@ -73,6 +90,18 @@ struct Gear: Codable, Equatable, Sendable {
     var laser: Bool { lens(front: false, "lidar") != nil }
     var trueDepth: Bool { lens(front: true, "truedepth") != nil }
     var isEmpty: Bool { lenses.isEmpty }
+
+    func deviceCapabilities() -> [String: Bool] {
+        [
+            "lidar": laser,
+            "truedepth": trueDepth,
+            "multicam": supportsMultiCam,
+            "stereo_depth": supportsStereoDepth,
+            "apple_log": lenses.contains { $0.formats.contains { $0.colours.contains(.log) } },
+            "apple_log_2": lenses.contains { $0.formats.contains { $0.colours.contains(.log2) } },
+            "variable_aperture": lenses.contains { $0.apertures.count > 1 },
+        ]
+    }
 
     func zoom(_ name: String) -> String? {
         if let f = lens(front: false, name)?.focalLength35mm, let wf = lens(front: false, "wide")?.focalLength35mm, f > 0, wf > 0 {
@@ -553,6 +582,43 @@ struct Gear: Codable, Equatable, Sendable {
         )
     }()
 
+    #if DEBUG || targetEnvironment(simulator)
+    /// Fixed-aperture dual rear cameras and a TrueDepth front camera, without LiDAR.
+    static let simulatorBaseProfile: Gear = {
+        let colours: [Setup.Colour] = [.hlg, .normal]
+        let stabs = [0, 1, 2, 3]
+        func formats(maxHD: Double, depth: Bool = false) -> [Format] {
+            [
+                Format(width: 3840, height: 2160, least: 24, most: 30, colours: colours, beside: true, depth: depth, binned: false, stabilisations: stabs),
+                Format(width: 3840, height: 2160, least: 24, most: 60, colours: colours, beside: false, depth: depth, binned: false, stabilisations: stabs),
+                Format(width: 1920, height: 1080, least: 24, most: 60, colours: colours, beside: true, depth: depth, binned: false, stabilisations: stabs),
+                Format(width: 1920, height: 1080, least: 24, most: maxHD, colours: colours, beside: false, depth: depth, binned: false, stabilisations: stabs),
+                Format(width: 1280, height: 720, least: 24, most: 60, colours: colours, beside: true, depth: depth, binned: true, stabilisations: [0, 1]),
+            ]
+        }
+        let lenses = [
+            Lens(front: false, name: "ultra wide", formats: formats(maxHD: 120), straightens: true, apertures: [], iso: [25, 3200], angle: 106.2, focalLength35mm: 13, defaultAperture: 2.4),
+            Lens(front: false, name: "wide", formats: formats(maxHD: 240), straightens: false, apertures: [], iso: [25, 3200], angle: 73.7, focalLength35mm: 26, minFocusDistanceMM: 120, defaultAperture: 1.5),
+            Lens(front: true, name: "truedepth", formats: formats(maxHD: 120, depth: true), straightens: false, apertures: [], iso: [25, 3200], angle: 73.2, focalLength35mm: 23, minFocusDistanceMM: 150, defaultAperture: 1.9),
+        ]
+        let live = [
+            Format(width: 3840, height: 2160, least: 30, most: 30, colours: colours, beside: false, depth: false, binned: false, stabilisations: [0]),
+            Format(width: 1920, height: 1440, least: 60, most: 60, colours: colours, beside: false, depth: false, binned: false, stabilisations: [0]),
+            Format(width: 1920, height: 1080, least: 30, most: 60, colours: colours, beside: false, depth: false, binned: false, stabilisations: [0]),
+        ]
+        let together = [
+            ["front truedepth", "back ultra wide"],
+            ["front truedepth", "back wide"],
+            ["back ultra wide", "back wide"],
+        ]
+        return Gear(
+            lenses: lenses, live: live, together: together, proRes: false,
+            deviceModel: "iPhone 14 (Sim)", osVersion: "27.2",
+            supportsMultiCam: true, supportsFaceTracking: true, isSimulated: true
+        )
+    }()
+    #endif
+
     init(
         lenses: [Lens], live: [Format], together: [[String]], proRes: Bool,
         deviceModel: String = "iPhone", osVersion: String = "",
@@ -562,6 +628,7 @@ struct Gear: Codable, Equatable, Sendable {
         supportsFaceTracking: Bool = false, supportsSceneReconstruction: Bool = false,
         supportsConstantColor: Bool = false, supportsProRAW: Bool = false, supportsExternalStorage: Bool = false,
         supportsExternalSync: Bool = false, supportsCameraControl: Bool = false, supportsSmudgeDetection: Bool = false,
+        supportsStereoDepth: Bool = false,
         isSimulated: Bool = false
     ) {
         self.lenses = lenses; self.live = live; self.together = together; self.proRes = proRes
@@ -572,6 +639,7 @@ struct Gear: Codable, Equatable, Sendable {
         self.supportsFaceTracking = supportsFaceTracking; self.supportsSceneReconstruction = supportsSceneReconstruction
         self.supportsConstantColor = supportsConstantColor; self.supportsProRAW = supportsProRAW; self.supportsExternalStorage = supportsExternalStorage
         self.supportsExternalSync = supportsExternalSync; self.supportsCameraControl = supportsCameraControl; self.supportsSmudgeDetection = supportsSmudgeDetection
+        self.supportsStereoDepth = supportsStereoDepth
         self.isSimulated = isSimulated
     }
 

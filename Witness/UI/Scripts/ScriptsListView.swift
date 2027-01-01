@@ -484,10 +484,6 @@ struct ScriptRowView: View {
     var circledCount = 0
     var badge: String? = nil
 
-    private var readTime: String? {
-        script.spokenWordCount > 0 ? script.estimatedReadTimeLabel : nil
-    }
-
     private var takes: String? {
         guard let takeCount else { return nil }
         switch takeCount {
@@ -497,7 +493,8 @@ struct ScriptRowView: View {
         }
     }
 
-    private var facts: Text {
+    private func facts(seconds: Int) -> Text {
+        let readTime = seconds > 0 ? ScriptProject.formatReadTime(seconds: seconds) : nil
         let lead = [readTime, takes].compactMap { $0 }.joined(separator: " · ")
         guard circledCount > 0 else {
             return Text(verbatim: [lead, script.camera?.label ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
@@ -507,11 +504,11 @@ struct ScriptRowView: View {
         return Text("\(lead) · \(circledCount) \(star)\(camera)")
     }
 
-    private var spoken: String {
+    private func spoken(seconds: Int) -> String {
         var parts = [script.title]
         if let badge { parts.append(badge) }
-        if script.spokenWordCount > 0 {
-            let duration = Duration.seconds(script.estimatedSeconds)
+        if seconds > 0 {
+            let duration = Duration.seconds(seconds)
             parts.append("about " + duration.formatted(.units(allowed: [.minutes, .seconds], width: .wide)))
         }
         if let takes { parts.append(takes) }
@@ -521,7 +518,9 @@ struct ScriptRowView: View {
     }
 
     var body: some View {
-        let preview = script.openingPreview
+        let document = script.parsed
+        let preview = document.openingPreview
+        let seconds = ScriptProject.estimatedSeconds(wordCount: document.displayWords.count, wpm: script.effectiveWPM)
 
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
@@ -543,7 +542,7 @@ struct ScriptRowView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
-            facts
+            facts(seconds: seconds)
                 .font(.footnote)
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
@@ -553,7 +552,7 @@ struct ScriptRowView: View {
         .frame(maxWidth: .infinity, minHeight: WT.hitMin, alignment: .leading)
         .contentShape(.rect)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(spoken)
+        .accessibilityLabel(spoken(seconds: seconds))
     }
 }
 
@@ -562,27 +561,36 @@ struct ScriptRowView: View {
 /// A script as it reads on the page: beat headings, spoken lines, and quieter [cues].
 struct ScriptFormattedBodyView: View {
     let text: String
+    var isCollapsed = false
 
     var body: some View {
         let paragraphs = ScriptDocumentParser.parse(text).paragraphs
-
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(paragraphs) { paragraph in
-                Group {
-                    if paragraph.isHeading {
-                        Text(Self.line(paragraph))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .accessibilityAddTraits(.isHeader)
-                    } else {
-                        Text(Self.line(paragraph))
-                            .font(.body)
-                            .lineSpacing(4)
-                            .foregroundStyle(.primary)
-                    }
+        let isLarge = paragraphs.count > 200
+        let visible = isLarge && isCollapsed ? Array(paragraphs.prefix(32)) : paragraphs
+        let rows = ForEach(visible) { paragraph in
+            Group {
+                if paragraph.isHeading {
+                    Text(Self.line(paragraph))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityAddTraits(.isHeader)
+                } else {
+                    Text(Self.line(paragraph))
+                        .font(.body)
+                        .lineSpacing(4)
+                        .foregroundStyle(.primary)
                 }
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, topSpacing(paragraph, in: paragraphs))
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, topSpacing(paragraph, in: visible))
+        }
+
+        // The detail view uses the measured height to decide whether to offer expansion.
+        Group {
+            if isLarge && !isCollapsed {
+                LazyVStack(alignment: .leading, spacing: 0) { rows }
+            } else {
+                VStack(alignment: .leading, spacing: 0) { rows }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -165,18 +165,25 @@ final class FaceStillnessMonitor: @unchecked Sendable {
         return dest
     }
 
+    #if targetEnvironment(simulator)
+    /// Goes through the protocol rather than the concrete request type: the iOS 26 simulator's Vision
+    /// does not export the concrete accessors, and a direct reference stops the app loading there.
+    private static func preferCPU<R: VisionRequest>(_ request: inout R) {
+        let cpu = request.supportedComputeStageDevices[.main]?.first(where: {
+            if case .cpu = $0 { return true }
+            return false
+        })
+        if let cpu { request.setComputeDevice(cpu, for: .main) }
+    }
+    #endif
+
     private func detectFaces(
         in pixelBuffer: CVPixelBuffer,
         orientation: CGImagePropertyOrientation
     ) async -> [FaceObservation] {
         var request = DetectFaceRectanglesRequest()
         #if targetEnvironment(simulator)
-        if let cpu = request.supportedComputeStageDevices[.main]?.first(where: {
-            if case .cpu = $0 { return true }
-            return false
-        }) {
-            request.setComputeDevice(cpu, for: .main)
-        }
+        Self.preferCPU(&request)
         #endif
         do {
             return try await request.perform(on: pixelBuffer, orientation: orientation)
@@ -199,7 +206,7 @@ final class FaceStillnessMonitor: @unchecked Sendable {
         generation: UInt64
     ) -> Reading? {
         let largest = observations
-            .map(\.boundingBox.cgRect)
+            .map { $0.boundingBox.cgRect }
             .filter { $0.width.isFinite && $0.height.isFinite && $0.width > 0.03 && $0.height > 1e-4 }
             .max { $0.width < $1.width }
 

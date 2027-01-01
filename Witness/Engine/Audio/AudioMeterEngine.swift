@@ -5,8 +5,8 @@ import Foundation
 typealias ChannelSpec = AudioMeterEngine.ChannelSpec
 typealias ChannelSummary = AudioMeterEngine.ChannelSummary
 
-/// Double-precision Direct Form II Transposed biquad filter used for ITU-R BS.1770-4 K-weighting,
-/// room-tone band splitting, and octave-band IR analysis.
+/// Double-precision Direct Form II Transposed biquad filter used for ITU-R BS.1770-4 K-weighting
+/// and octave-band IR analysis.
 struct AudioBiquad: Sendable {
     var b0: Double
     var b1: Double
