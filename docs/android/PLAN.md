@@ -13,9 +13,9 @@ All paths below are proposed relative to the repository root unless linked. Comm
 - [ ] Compare [FORMAT.md](../FORMAT.md), the [demo writer](../../Witness/Engine/Simulator/DemoBundleSeeder.swift), [library](../../Witness/Engine/Storage/BundleLibrary.swift) and [exporter](../../Witness/Engine/Exporters/AppPackExporter.swift). Record actual movie lookup, frame numbering, tracking codes and missing-value handling in `docs/android/compatibility.md`.
 - [ ] Create `android/settings.gradle.kts`, Gradle wrapper, `android/bundle/build.gradle.kts` and `android/app/build.gradle.kts`. Pin compatible JDK, SDK, plugin and ARCore versions in the build documentation. Keep SDK paths local.
 - [ ] Add `android/bundle/src/test/resources/minimal.witness/` with explicitly simulated inputs: identity, a one-metre translation and a dropped sample. In `android/bundle/src/test/kotlin/BundleWriterTest.kt`, assert exact CSV headers, final newlines, finite values, column order and relative paths. Reject a transposed matrix and a broken movie reference.
-- [ ] Implement `android/bundle/src/main/kotlin/BundleWriter.kt`. Check `info.json`, `take/info.json`, `take/frames.csv`, `take/path.csv` and loss reporting against the fixture. Resolve Android clock labels and unavailable required fields with reader tests; propose an additive schema change if needed rather than silently changing 2.1.
+- [ ] Implement `android/bundle/src/main/kotlin/BundleWriter.kt`. Check `info.json`, `take/info.json`, `take/frames.csv`, `take/path.csv` and loss reporting against the fixture. Resolve Android clock labels and unavailable required fields with reader tests; propose an additive schema change if needed rather than silently changing 2.2.
 
-**Gate:** `cd android && ./gradlew :bundle:test` passes without a phone. Record any incompatibility explicitly before claiming 2.1 support.
+**Gate:** `cd android && ./gradlew :bundle:test` passes without a phone. Record any incompatibility explicitly before claiming 2.2 support; retain a 2.1 reader fixture.
 
 ## 2. Prove capture on the S24 Ultra
 
@@ -37,5 +37,5 @@ All paths below are proposed relative to the repository root unless linked. Comm
 ## 4. Optional depth, then broader parity
 
 - [ ] Probe raw depth availability and timestamps in `android/app/src/main/java/witness/DepthSource.kt`. Preserve confidence and invalid pixels; distinguish new observations from reprojected depth. Test near/far targets, missing depth and camera motion.
-- [ ] Test millimetres to metres, row strides and sensor orientation in `android/bundle/src/test/kotlin/DepthWriterTest.kt`. For `take/room_depth.bin`, verify float16 metres and independent LZFSE blocks against the CSV offsets using a reference decoder. Review native dependency licensing and ABI support first. If unavailable, omit the stream rather than mislabel another encoding.
+- [ ] Test millimetres to metres, row strides and sensor orientation in `android/bundle/src/test/kotlin/DepthWriterTest.kt`. For `take/room_depth.bin`, choose and verify a reader-compatible type (2.2 uses f32 for tracked ARKit and f16 for AVFoundation); test metric values and independent LZFSE blocks against the CSV offsets using a reference decoder. Review native dependency licensing and ABI support first. If unavailable, omit the stream rather than mislabel another encoding.
 - [ ] Repeat the clean shot with depth disabled and enabled; compare frame loss, thermal behavior and storage. Only then prioritize audio sync, motion logs, lighting and additional devices. Keep segmentation a separate post-production experiment.

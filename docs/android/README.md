@@ -1,20 +1,20 @@
 # Witness for Android
 
-**Status: proposal, not a build.** First target: Samsung Galaxy S24 Ultra, rear main camera, landscape. The first useful result is a short video whose camera motion can drive a Blender camera without manually tracking the footage. See the [implementation plan](PLAN.md) for milestones and pass criteria.
+**Status: proposal, not a build.** See the [platform quickstarts](../guides/quickstart/README.md) for available tests. First target: Samsung Galaxy S24 Ultra, rear main camera, landscape. The first useful result is a short video whose camera motion can drive a Blender camera without manually tracking the footage. See the [implementation plan](PLAN.md) for milestones and pass criteria.
 
 ## What to share
 
 Share **recordings and tests**, not the iOS UI or Apple camera stack. Keep a separate Gradle build under `android/` alongside the Xcode project. Start with a native Kotlin app and a JVM-only bundle library. Keep the existing iOS build unchanged.
 
 - `android/app`: Compose viewfinder controls, permissions and lifecycle. ARCore owns the camera. Draw the same clean camera texture to an encoder surface and a separate preview; draw guides only on the preview. Start with MediaCodec AVC and MediaMuxer MP4. Negotiate actual dimensions and frame rate on device.
-- `android/bundle`: accept timestamped frame observations and encoded sample receipts, reconcile them by presentation time, then write the [Witness 2.1 format](../FORMAT.md). No Android dependencies here. Use bounded queues, record loss and never block capture on file export.
+- `android/bundle`: accept timestamped frame observations and encoded sample receipts, reconcile them by presentation time, then write the [Witness 2.2 format](../FORMAT.md). No Android dependencies here. Use bounded queues, record loss and never block capture on file export.
 - Desktop: validate the raw folder first. A `.witness` directory is **not** a Blender pack. The [Swift exporter](../../Witness/Engine/Exporters/AppPackExporter.swift) creates that pack separately. Test its input assumptions; provide a small desktop adapter if needed so Android users do not need an iPhone.
 
 ## Compatibility boundaries
 
 | Concern | Initial policy |
 | --- | --- |
-| Identity | Root `info.json`: `format: witness`, `version: 2`, `schema_minor: 1`, actual writer version, `main: phone back`, relative `main_video`. Verify MP4 discovery in readers, not just [file classification](../../Witness/Shared/BundleFiles.swift). |
+| Identity | Root `info.json`: `format: witness`, `version: 2`, `schema_minor: 2`, actual writer version, `main: phone back`, relative `main_video`. Verify MP4 discovery in readers, not just [file classification](../../Witness/Shared/BundleFiles.swift). |
 | Timing | Keep original nanoseconds and media PTS. Map to a single monotonic timeline in seconds. Measure offsets and drift; do not assume camera, IMU and system clocks share an epoch. Never label Android time as Mach time. |
 | Pose | Use physical camera-to-world pose, not the display view matrix. Metres, right-handed Y-up, camera looking down −Z, columns serialized first. Apply the Blender axis conversion once, at import. |
 | Optics | Match texture intrinsics to the encoded pixel grid, including crop, rotation and scale. Do not copy CPU image calibration onto a different texture. |
